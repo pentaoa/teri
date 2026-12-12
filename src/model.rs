@@ -49,15 +49,22 @@ impl Client {
 }
 
 pub fn claude_home() -> PathBuf {
-    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude"))
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".claude"))
 }
 pub fn codex_home() -> PathBuf {
-    std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"))
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".codex"))
 }
 
 /// Claude stores sessions under projects/<cwd with every non-alphanumeric char replaced by '-'>.
 pub fn claude_dir_for(cwd: &str) -> PathBuf {
-    let enc: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let enc: String = cwd
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
     claude_home().join("projects").join(enc)
 }
 
@@ -85,7 +92,10 @@ impl Registry {
         data_dir().join("projects.json")
     }
     pub fn load() -> R<Registry> {
-        Ok(read_json(&Self::path())?.unwrap_or(Registry { projects: vec![], auto_archive: true }))
+        Ok(read_json(&Self::path())?.unwrap_or(Registry {
+            projects: vec![],
+            auto_archive: true,
+        }))
     }
     pub fn save(&self) -> R<()> {
         mkdir_private(&data_dir()).ctx("create data dir")?;
@@ -104,9 +114,21 @@ impl Registry {
         if let Some(i) = self.projects.iter().position(|p| p.path == dir) {
             return (i, false);
         }
-        let name = Path::new(dir).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.into());
-        self.projects.push(Project { path: dir.into(), name, added: now_ms() });
-        self.projects.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.path.cmp(&b.path)));
+        let name = Path::new(dir)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.into());
+        self.projects.push(Project {
+            path: dir.into(),
+            name,
+            added: now_ms(),
+        });
+        self.projects.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.path.cmp(&b.path))
+        });
         (self.projects.iter().position(|p| p.path == dir).unwrap_or(0), true)
     }
 }
@@ -239,7 +261,11 @@ fn cache_path() -> PathBuf {
 }
 
 fn mtime_ms(m: &fs::Metadata) -> i64 {
-    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0)
+    m.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn list_native() -> Vec<(Client, PathBuf)> {
@@ -295,15 +321,21 @@ fn codex_titles() -> HashMap<String, String> {
     m
 }
 
+/// (index, client, path, size, mtime) of a file whose metadata must be re-read
+type Todo = (usize, Client, PathBuf, u64, i64);
+
 /// Scan every native session on this machine (metadata cached by size + mtime) and
 /// merge in sessions that only survive in the archive.
 pub fn scan() -> Vec<Session> {
     let mut cache: Cache = read_json(&cache_path()).ok().flatten().unwrap_or_default();
     if cache.v != CACHE_V {
-        cache = Cache { v: CACHE_V, files: HashMap::new() };
+        cache = Cache {
+            v: CACHE_V,
+            files: HashMap::new(),
+        };
     }
     let files = list_native();
-    let mut todo: Vec<(usize, Client, PathBuf, u64, i64)> = vec![];
+    let mut todo: Vec<Todo> = vec![];
     let mut out: Vec<Option<Session>> = vec![None; files.len()];
     for (i, (c, p)) in files.iter().enumerate() {
         let Ok(md) = fs::metadata(p) else { continue };
@@ -311,17 +343,28 @@ pub fn scan() -> Vec<Session> {
         let k = p.to_string_lossy().into_owned();
         match cache.files.get(&k) {
             Some(e) if e.size == size && e.mtime == mt && e.client == *c => {
-                out[i] = Some(Session { client: *c, path: Some(p.clone()), meta: e.meta.clone(), size, mtime: mt, arch: Arch::None, arch_size: 0 })
+                out[i] = Some(Session {
+                    client: *c,
+                    path: Some(p.clone()),
+                    meta: e.meta.clone(),
+                    size,
+                    mtime: mt,
+                    arch: Arch::None,
+                    arch_size: 0,
+                })
             }
             _ => todo.push((i, *c, p.clone(), size, mt)),
         }
     }
     if !todo.is_empty() {
         let titles = codex_titles();
-        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(8);
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .min(8);
         // biggest first so the slowest file does not land last
-        todo.sort_by(|a, b| b.3.cmp(&a.3));
-        let mut buckets: Vec<Vec<(usize, Client, PathBuf, u64, i64)>> = (0..n).map(|_| vec![]).collect();
+        todo.sort_by_key(|a| std::cmp::Reverse(a.3));
+        let mut buckets: Vec<Vec<Todo>> = (0..n).map(|_| vec![]).collect();
         for (j, t) in todo.into_iter().enumerate() {
             buckets[j % n].push(t);
         }
@@ -334,7 +377,18 @@ pub fn scan() -> Vec<Session> {
                         b.into_iter()
                             .filter_map(|(i, c, p, size, mt)| {
                                 let meta = read_meta(c, &p, titles).ok()?;
-                                Some((i, Session { client: c, path: Some(p), meta, size, mtime: mt, arch: Arch::None, arch_size: 0 }))
+                                Some((
+                                    i,
+                                    Session {
+                                        client: c,
+                                        path: Some(p),
+                                        meta,
+                                        size,
+                                        mtime: mt,
+                                        arch: Arch::None,
+                                        arch_size: 0,
+                                    },
+                                ))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -348,10 +402,21 @@ pub fn scan() -> Vec<Session> {
     }
     let mut sessions: Vec<Session> = out.into_iter().flatten().collect();
     // refresh the cache with exactly what exists now
-    let mut nc = Cache { v: CACHE_V, files: HashMap::new() };
+    let mut nc = Cache {
+        v: CACHE_V,
+        files: HashMap::new(),
+    };
     for s in &sessions {
         if let Some(p) = &s.path {
-            nc.files.insert(p.to_string_lossy().into_owned(), CacheEnt { client: s.client, size: s.size, mtime: s.mtime, meta: s.meta.clone() });
+            nc.files.insert(
+                p.to_string_lossy().into_owned(),
+                CacheEnt {
+                    client: s.client,
+                    size: s.size,
+                    mtime: s.mtime,
+                    meta: s.meta.clone(),
+                },
+            );
         }
     }
     let _ = mkdir_private(&data_dir());
@@ -364,25 +429,39 @@ pub fn scan() -> Vec<Session> {
         let k = (s.client, s.meta.id.clone());
         if let Some(a) = arch.get(&k) {
             s.arch_size = a.gz_size;
-            s.arch = if a.size == s.size && a.mtime == s.mtime { Arch::Current } else { Arch::Stale };
+            s.arch = if a.size == s.size && a.mtime == s.mtime {
+                Arch::Current
+            } else {
+                Arch::Stale
+            };
         }
         seen.insert(k);
     }
     for (k, a) in arch {
         if !seen.contains(&k) {
-            sessions.push(Session { client: a.client, path: None, meta: a.meta, size: a.size, mtime: a.mtime, arch: Arch::Only, arch_size: a.gz_size });
+            sessions.push(Session {
+                client: a.client,
+                path: None,
+                meta: a.meta,
+                size: a.size,
+                mtime: a.mtime,
+                arch: Arch::Only,
+                arch_size: a.gz_size,
+            });
         }
     }
-    sessions.sort_by(|a, b| b.meta.last_ts.cmp(&a.meta.last_ts));
+    sessions.sort_by_key(|a| std::cmp::Reverse(a.meta.last_ts));
     sessions
 }
 
 /// Cheap peek at `"payload":{"type":"X"` without parsing the line.
 fn payload_type(l: &str) -> &str {
-    if let Some(i) = l.find("\"payload\":{\"type\":\"") {
-        let r = &l[i + 19..];
-        if let Some(j) = r.find('"') {
-            return &r[..j];
+    for pat in ["\"payload\":{\"type\":\"", "\"payload\": {\"type\": \""] {
+        if let Some(i) = l.find(pat) {
+            let r = &l[i + pat.len()..];
+            if let Some(j) = r.find('"') {
+                return &r[..j];
+            }
         }
     }
     ""
@@ -407,9 +486,11 @@ fn top_type(l: &str) -> &str {
                 b'{' | b'[' => depth += 1,
                 b'}' | b']' => depth -= 1,
                 b'"' => {
-                    if depth == 1 && l[i..].starts_with("\"type\":\"") {
-                        let r = &l[i + 8..];
-                        return r.find('"').map(|j| &r[..j]).unwrap_or("");
+                    if depth == 1 && l[i..].starts_with("\"type\":") {
+                        let r = l[i + 7..].trim_start();
+                        if let Some(r) = r.strip_prefix('"') {
+                            return r.find('"').map(|j| &r[..j]).unwrap_or("");
+                        }
                     }
                     in_str = true;
                 }
@@ -422,12 +503,19 @@ fn top_type(l: &str) -> &str {
 }
 
 fn line_ts(l: &str) -> Option<i64> {
-    let i = l.find("\"timestamp\":\"")?;
-    let r = &l[i + 13..];
+    let (i, n) = match l.find("\"timestamp\":\"") {
+        Some(i) => (i, 13),
+        None => (l.find("\"timestamp\": \"")?, 14),
+    };
+    let r = &l[i + n..];
     parse_ts(&r[..r.find('"')?])
 }
 
-const META_LIM: Limits = Limits { msg: 4_000, tool: 200, args: 200 };
+const META_LIM: Limits = Limits {
+    msg: 4_000,
+    tool: 200,
+    args: 200,
+};
 
 pub fn read_meta(c: Client, p: &Path, titles: &HashMap<String, String>) -> R<Meta> {
     let f = fs::File::open(p).ctx("open")?;
@@ -466,7 +554,9 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                 let t = top_type(l);
                 match t {
                     "user" | "assistant" => {
-                        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+                        let Ok(v) = serde_json::from_str::<Value>(l) else {
+                            continue;
+                        };
                         let pp = parse::claude(&v, META_LIM);
                         if let Some(ts) = pp.ts {
                             bump_ts(&mut m, ts);
@@ -504,7 +594,9 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                         }
                     }
                     "ai-title" | "custom-title" | "summary" => {
-                        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+                        let Ok(v) = serde_json::from_str::<Value>(l) else {
+                            continue;
+                        };
                         if let Some(x) = v["customTitle"].as_str() {
                             custom_title = x.into();
                         } else if let Some(x) = v["aiTitle"].as_str() {
@@ -524,15 +616,19 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
             }
             Client::Codex => {
                 let pt = payload_type(l);
-                let t = if l.contains("\"type\":\"session_meta\"") && m.id.is_empty() {
+                let t = if (l.contains("\"type\":\"session_meta\"") || l.contains("\"type\": \"session_meta\""))
+                    && m.id.is_empty()
+                {
                     "session_meta"
-                } else if l.contains("\"type\":\"turn_context\"") {
+                } else if l.contains("\"type\":\"turn_context\"") || l.contains("\"type\": \"turn_context\"") {
                     "turn_context"
                 } else {
                     ""
                 };
                 if !t.is_empty() {
-                    let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(l) else {
+                        continue;
+                    };
                     let pl = &v["payload"];
                     if t == "session_meta" {
                         m.id = pl["id"].as_str().unwrap_or("").into();
@@ -548,7 +644,9 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                 }
                 match pt {
                     "message" => {
-                        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+                        let Ok(v) = serde_json::from_str::<Value>(l) else {
+                            continue;
+                        };
                         let pp = parse::codex(&v, META_LIM);
                         if let Some(ts) = pp.ts {
                             bump_ts(&mut m, ts);
@@ -582,8 +680,15 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
         }
     }
     if m.id.is_empty() {
-        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        m.id = if c == Client::Codex && stem.len() >= 36 { stem[stem.len() - 36..].to_string() } else { stem };
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        m.id = if c == Client::Codex && stem.len() >= 36 {
+            stem[stem.len() - 36..].to_string()
+        } else {
+            stem
+        };
     }
     m.title = if !custom_title.is_empty() {
         custom_title
@@ -747,8 +852,16 @@ mod tests {
     use super::*;
     #[test]
     fn top_level_type() {
-        assert_eq!(top_type(r#"{"parentUuid":null,"message":{"type":"x"},"type":"user","uuid":"1"}"#), "user");
+        assert_eq!(
+            top_type(r#"{"parentUuid":null,"message":{"type":"x"},"type":"user","uuid":"1"}"#),
+            "user"
+        );
         assert_eq!(top_type(r#"{"a":"\"type\":\"no\"","type":"ai-title"}"#), "ai-title");
+        assert_eq!(top_type(r#"{"message": {"type": "x"}, "type": "user"}"#), "user");
+        assert_eq!(
+            payload_type(r#"{"type": "response_item", "payload": {"type": "message"}}"#),
+            "message"
+        );
     }
     #[test]
     fn within_paths() {

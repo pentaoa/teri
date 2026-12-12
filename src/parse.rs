@@ -25,8 +25,16 @@ pub struct Limits {
     pub tool: usize,
     pub args: usize,
 }
-pub const INDEX: Limits = Limits { msg: 32_000, tool: 4_000, args: 2_000 };
-pub const FULL: Limits = Limits { msg: usize::MAX, tool: usize::MAX, args: usize::MAX };
+pub const INDEX: Limits = Limits {
+    msg: 32_000,
+    tool: 4_000,
+    args: 2_000,
+};
+pub const FULL: Limits = Limits {
+    msg: usize::MAX,
+    tool: usize::MAX,
+    args: usize::MAX,
+};
 
 fn s(v: &Value) -> Option<String> {
     v.as_str().map(|x| x.to_string())
@@ -67,9 +75,20 @@ fn content_text(v: &Value) -> String {
 pub fn is_context_text(t: &str) -> bool {
     let t = t.trim_start();
     [
-        "<environment_context>", "<user_instructions>", "# AGENTS.md", "<permissions", "<INSTRUCTIONS>",
-        "<system-reminder>", "<command-name>", "<local-command-stdout>", "<local-command-caveat>",
-        "<developer", "<turn_aborted>", "<user_shell_command>", "<command-message>", "Caveat:",
+        "<environment_context>",
+        "<user_instructions>",
+        "# AGENTS.md",
+        "<permissions",
+        "<INSTRUCTIONS>",
+        "<system-reminder>",
+        "<command-name>",
+        "<local-command-stdout>",
+        "<local-command-caveat>",
+        "<developer",
+        "<turn_aborted>",
+        "<user_shell_command>",
+        "<command-message>",
+        "Caveat:",
     ]
     .iter()
     .any(|p| t.starts_with(p))
@@ -108,7 +127,10 @@ pub fn claude(v: &Value, lim: Limits) -> Parsed {
                             "tool_use" => {
                                 tu = true;
                                 let name = b["name"].as_str().unwrap_or("tool");
-                                texts.push(format!("[tool_use {name}] {}", trunc(&b["input"].to_string(), lim.args)));
+                                texts.push(format!(
+                                    "[tool_use {name}] {}",
+                                    trunc(&b["input"].to_string(), lim.args)
+                                ));
                             }
                             "tool_result" => {
                                 tr = true;
@@ -140,8 +162,7 @@ pub fn claude(v: &Value, lim: Limits) -> Parsed {
                 "meta"
             };
             let mut text = texts.join("\n");
-            if kind == "message"
-                && (v.get("isMeta").and_then(|x| x.as_bool()) == Some(true) || is_context_text(&text))
+            if kind == "message" && (v.get("isMeta").and_then(|x| x.as_bool()) == Some(true) || is_context_text(&text))
             {
                 kind = "context";
             }
@@ -151,7 +172,11 @@ pub fn claude(v: &Value, lim: Limits) -> Parsed {
             if kind == "message" {
                 text = trunc(&text, lim.msg);
             }
-            let role = if kind == "tool_result" { "tool".to_string() } else { role };
+            let role = if kind == "tool_result" {
+                "tool".to_string()
+            } else {
+                role
+            };
             let mut p = blank(&role, kind);
             p.text = text;
             p

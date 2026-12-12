@@ -86,7 +86,12 @@ fn add(args: &Args) -> R<()> {
     }
     let (i, new) = reg.add(&d);
     reg.save()?;
-    println!("{} {}  {}", if new { "已加入" } else { "已在名单里" }, reg.projects[i].name, d);
+    println!(
+        "{} {}  {}",
+        if new { "已加入" } else { "已在名单里" },
+        reg.projects[i].name,
+        d
+    );
     Ok(())
 }
 
@@ -124,7 +129,10 @@ fn ls() -> R<()> {
     let all = scan();
     let g = group(&reg, &all);
     for (p, l) in reg.projects.iter().zip(&g) {
-        let pending = l.iter().filter(|&&i| matches!(all[i].arch, Arch::Stale | Arch::None)).count();
+        let pending = l
+            .iter()
+            .filter(|&&i| matches!(all[i].arch, Arch::Stale | Arch::None))
+            .count();
         let last = l.iter().map(|&i| all[i].meta.last_ts).max().unwrap_or(0);
         println!(
             "{:<24} {:>4} 个会话  {:>3} 个待归档  最近 {:<12} {}",
@@ -141,7 +149,9 @@ fn ls() -> R<()> {
 fn sessions(args: &Args) -> R<()> {
     let reg = Registry::load()?;
     let d = dir_arg(args);
-    let Some(pi) = reg.find(&d) else { return Err(format!("{d} 不在名单里")) };
+    let Some(pi) = reg.find(&d) else {
+        return Err(format!("{d} 不在名单里"));
+    };
     let all = scan();
     let g = group(&reg, &all);
     let now = now_ms();
@@ -153,7 +163,15 @@ fn sessions(args: &Args) -> R<()> {
             Arch::None => "○",
             Arch::Only => "◌",
         };
-        println!("{a} {:<6} {}  {:>4} 条  {:<12} {:>8}  {}", s.client.key(), s.meta.id, s.meta.msgs, ago(s.meta.last_ts, now), human_size(s.size), one_line(&s.title(), 60));
+        println!(
+            "{a} {:<6} {}  {:>4} 条  {:<12} {:>8}  {}",
+            s.client.key(),
+            s.meta.id,
+            s.meta.msgs,
+            ago(s.meta.last_ts, now),
+            human_size(s.size),
+            one_line(&s.title(), 60)
+        );
     }
     Ok(())
 }
@@ -166,7 +184,10 @@ fn archive_cmd(args: &Args) -> R<()> {
         None
     } else {
         let d = dir_arg(args);
-        Some(reg.find(&d).ok_or_else(|| format!("{d} 不在名单里（用 --all 归档全部项目）"))?)
+        Some(
+            reg.find(&d)
+                .ok_or_else(|| format!("{d} 不在名单里（用 --all 归档全部项目）"))?,
+        )
     };
     let (mut n, mut fail) = (0, 0);
     for (pi, l) in g.iter().enumerate() {
@@ -189,7 +210,15 @@ fn archive_cmd(args: &Args) -> R<()> {
         }
     }
     if !args.flag("quiet") {
-        println!("已归档 {n} 个会话{}，归档共 {}", if fail > 0 { format!("，失败 {fail} 个") } else { String::new() }, human_size(archive_bytes()));
+        println!(
+            "已归档 {n} 个会话{}，归档共 {}",
+            if fail > 0 {
+                format!("，失败 {fail} 个")
+            } else {
+                String::new()
+            },
+            human_size(archive_bytes())
+        );
     }
     if fail > 0 {
         return Err("部分会话归档失败".into());

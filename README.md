@@ -1,85 +1,234 @@
-# teri
+<h1 align="center">teri</h1>
 
-本地的 Claude Code / Codex 会话管理工具。静态 Rust 单二进制（约 3.3 MB），不联网、没有后台进程。
+<p align="center">
+  <strong>简体中文</strong> &nbsp; / &nbsp; <a href="README.en.md">English</a>
+</p>
 
-在项目目录里输入 `teri`，这个目录就会加入管理名单，同时打开管理界面。
+<p align="center">
+  <strong>Claude Code 与 Codex 的本地会话管家</strong>
+</p>
 
-## 界面
+<p align="center">
+  <code>teri</code> 按项目收拢 Claude Code 和 Codex 的原生会话，放进一个 btop 风格的终端界面。用方向键浏览，按回车可以继续、压缩、转交或导出会话。原文件丢了，也能从归档找回。
+</p>
 
-```
- teri   3 个项目 · 8 个会话 · 归档 48 MB                         ⠋ 归档 2/5   15:16:15
-╭┤¹项目├──────────────╮╭┤³会话 my-app · 2├─────────────────────────────────────────╮
-│▌my-app           2  ││      标题                               消息  更新     大小 │
-│ ● ~/projects/my-app ││▌ CX  修复登录页的表单校验 …           7 12-04 01:33  452 KB ●│
-│ ubuntu           6  ││  CL  重构配置加载逻辑 …               4 12-04 01:29  471 KB ○│
-╰─────────────────────╯╰─────────────────────────────────────────────────────╯
-╭┤²活动 近 42 天├─────╮╭┤⁴Codex 01a23cf4 · ⎇ main ├────────────────────────────╮
-│          ▂█ ▁▇▄██   ││ › 你  12-04 01:33 …                                     │
-╰─────────────────────╯╰─────────────────────────────────────────────────────╯
-  ↑↓ 选择   → 全文   ⏎ 操作   ← 项目   / 搜索   ? 帮助   Esc 返回
-```
+<p align="center">
+  <img src="https://img.shields.io/badge/Linux-x86__64%20%7C%20arm64-20252B?style=flat-square" alt="Linux x86_64 / arm64">
+  &nbsp;
+  <img src="https://img.shields.io/badge/macOS-supported-20252B?style=flat-square" alt="macOS">
+  &nbsp;
+  <img src="https://img.shields.io/badge/Rust-stable-20252B?style=flat-square" alt="Rust stable">
+  &nbsp;
+  <img src="https://img.shields.io/badge/TUI-Ratatui-FFA4A4?style=flat-square&amp;labelColor=20252B" alt="Ratatui TUI">
+  &nbsp;
+  <img src="https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex-BADFDB?style=flat-square&amp;labelColor=20252B" alt="Claude Code / Codex">
+  &nbsp;
+  <img src="https://img.shields.io/badge/License-MIT-20252B?style=flat-square" alt="MIT License">
+</p>
 
-| 键 | 作用 |
-|---|---|
-| ↑ ↓ | 选择 |
-| → | 进入下一层：项目 → 会话 → 全文 |
-| ← | 回到上一层 |
-| ⏎ | 打开所选项目或会话的操作菜单 |
-| Esc | 返回、关闭；在最外层时退出 |
+<p align="center">
+  <a href="#快速开始"><strong>开始使用</strong></a> &nbsp; / &nbsp;
+  <a href="docs/使用说明.md">使用说明</a> &nbsp; / &nbsp;
+  <a href="#显示内容">功能一览</a> &nbsp; / &nbsp;
+  <a href="#快捷键">快捷键</a>
+</p>
 
-在全文里，← → 跳到上一轮或下一轮提问，`t` 切换是否显示工具调用。另有快捷键 `/` 搜索、`c` 继续、`t` 转到另一个产品、`e` 导出、`a` 归档、`d` 删除、`r` 重新扫描，按 `?` 查看全部。
+<br>
 
-**会话菜单**
+<p align="center">
+  <img src="assets/teri-hero.png" alt="teri 界面：项目列表、会话列表、活动图和会话预览" width="100%">
+</p>
 
-- **继续这个会话**：原生恢复，即 `claude --resume` / `codex resume`。teri 会先暂停界面，等会话退出后再回来。
-- **压缩后转到 Codex / Claude 继续**：把会话压缩成交接包，在另一个产品里开一个新会话，交接包作为第一条消息。
-- **压缩后开新的同产品会话**：适合上下文太长的时候。
-- **只生成压缩包**：写到 `~/.local/share/teri/packs/`。
-- **导出**：可选只含对话的 Markdown、含工具调用和输出的 Markdown、原始 JSONL，或压缩交接包。导出到 `~/teri-exports/<项目>/`。
-- **复制 / 移动到其他项目**：会改写会话里的项目路径并分配新的会话 ID，之后可以在目标目录里原生继续。移动时会先把原会话归档，再删除原文件。
-- **立即归档 / 从归档恢复 / 删除**：删除前会完整归档一次，之后仍可以恢复。
+<p align="center">
+  <sub>截图使用虚构的演示会话</sub>
+</p>
 
-**项目菜单**：查看会话、新建 Claude / Codex 会话、归档全部会话、开关自动归档、移出管理名单。移出名单不会删除任何文件。
+---
 
-## 压缩交接包
+> [!IMPORTANT]
+> **数据只在本机：** teri 不联网，也没有后台进程。它只读取 Claude Code 和 Codex 自己写下的会话文件。只有你在菜单里选择复制、移动、恢复或删除时，才会写入这些目录；删除前一定会先完整归档。
 
-- **开头**：项目目录、Git 状态（分支、最新提交、未提交改动数），以及原始会话文件的路径，需要细节时让新会话自己去读。
-- **始终保留**：最初两条用户请求，也就是目标。
-- **其余部分**：从最新往回尽量多放，预算约 100 KB，超出的中间部分标明省略了多少条。
-- **去掉的内容**：工具输出；工具调用只保留一行，Codex 的 `exec_command` 只保留命令本身。
-- **密钥**：API key、令牌、私钥块等替换成 `[REDACTED:类型]`。
+## 快速开始
 
-## 归档
+**需要：** Linux（x86_64 / arm64）或 macOS、Rust 稳定版，以及至少装了 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 或 [Codex CLI](https://github.com/openai/codex) 中的一个。日常用法见 [使用说明](docs/使用说明.md)。
 
-- **位置**：`~/.local/share/teri/archive/{claude,codex}/<会话ID>.jsonl.gz`，旁边的 `<会话ID>.json` 记录原路径、字节数、SHA-256 和统计信息。
-- **自动归档**：打开 teri 时，会在后台把已管理项目中有新内容的会话归档一遍。可以在项目菜单里关掉；也可以把 `teri archive --all --quiet` 放进 cron。
-- **原文件变短或被改写时**：旧归档改名保留，不会被覆盖。
-- **原文件消失时**：会话仍然显示，标为 ◌，可以查看、导出，也可以恢复到原位置。恢复时会校验 SHA-256。
-- **归档状态**：● 已归档；◐ 有新内容未归档；○ 未归档；◌ 原文件已不在，仅剩归档。
-
-## 命令行
-
-```
-teri                 加入当前目录并打开界面
-teri open            只打开界面
-teri add|rm [目录]   加入或移出管理名单
-teri ls              项目、会话数、待归档数
-teri sessions [目录] 列出会话
-teri archive [--all] 归档有新内容的会话
+```bash
+git clone https://github.com/pentaoa/teri.git
+cd teri
+cargo install --path . --locked
 ```
 
-## 会话来源
+进入任意项目目录，输入 `teri`：这个目录会加入管理名单，同时打开界面，并选中这个项目。已经在名单里的目录（包括它的子目录）不会重复加入。会话按记录里的工作目录归到项目，取包含它的最深一层已管理目录。
 
-- **Claude Code**：`~/.claude/projects/*/*.jsonl`（`CLAUDE_CONFIG_DIR` 可改）。标题依次取自定义标题、AI 标题、第一条提问。
-- **Codex**：`~/.codex/sessions/**/rollout-*.jsonl`（`CODEX_HOME` 可改）。标题取自 `session_index.jsonl` 的线程名，没有时取第一条提问。
+第一次打开时，teri 会在后台扫描本机所有会话，并把已管理项目的会话归档一遍。之后再打开，只处理有变化的文件。
 
-会话按记录里的 `cwd` 归到项目：取包含它的最深一层已管理目录。会话元数据按文件大小和修改时间缓存在 `index-cache.json`，没有变化时启动只需几毫秒。
+运行 `teri --version` 可查看已安装版本。
 
-## 构建
+> [!NOTE]
+> 继续会话或开新会话时，teri 会先把终端交给 `claude` / `codex`，等它们退出后再回到原来的界面，并重新扫描。按 <kbd>q</kbd> 或在最外层按 <kbd>Esc</kbd> 退出，不留任何进程。
 
+## 显示内容
+
+| 视图 | 内容 |
+| --- | --- |
+| **项目** | 已管理的目录、会话数，以及归档状态（● 全部已归档 / ◐ 有新内容） |
+| **活动** | btop 风格的柱状图，显示所选项目近 N 天每天的消息数，宽度随窗口自适应 |
+| **会话** | `CL` / `CX` 标签、标题、消息数、最近更新、文件大小和归档状态；Claude 标题依次取自定义标题、AI 标题、第一条提问，Codex 标题取线程名 |
+| **预览** | 所选会话的模型、分支、工具调用次数，以及最近几轮对话；只读文件末尾，再大的会话也是瞬间显示 |
+| **全文** | 完整对话，按轮跳转，可切换是否显示工具调用和输出；英文按单词换行，中文按字符换行 |
+| **操作菜单** | 回车打开：继续、跨产品转交、压缩后重开、导出、复制或移动到其他项目、归档、恢复、删除 |
+
+<p align="center">
+  <img src="assets/teri-menu.png" alt="teri 会话操作菜单" width="100%">
+</p>
+
+<details>
+<summary>会话操作详解</summary>
+
+| 操作 | 做什么 |
+| --- | --- |
+| **继续这个会话** | 原生恢复：`claude --resume <id>` / `codex resume <id>`，在会话原来的工作目录里启动 |
+| **压缩后转到另一个产品继续** | 把会话压缩成交接包，在 Codex（或 Claude）里开新会话，交接包作为第一条消息 |
+| **压缩后开新的同产品会话** | 上下文太长时用：新会话只带压缩后的上下文 |
+| **只生成压缩包** | 写到 `~/.local/share/teri/packs/`，可以用分页器直接打开 |
+| **导出** | Markdown（只含对话）、Markdown（含工具调用和输出）、原始 JSONL、压缩交接包；导出前会遮盖密钥 |
+| **复制 / 移动到其他项目** | 改写会话里的项目路径并分配新的会话 ID，之后可以在目标目录里原生继续；移动 = 复制 + 原会话归档后删除 |
+| **立即归档 / 从归档恢复** | gzip 归档，记录 SHA-256；恢复时校验，原位置已有文件就不覆盖 |
+| **删除** | 先完整归档，确认归档和原文件一致后才删除；之后仍可以恢复 |
+
+</details>
+
+**压缩交接包**的内容：
+
+- 项目目录、Git 状态（分支、最新提交、未提交改动数）和原始会话文件的路径，新会话需要细节时可以自己去读。
+- 始终保留最初两条提问（也就是目标），再从最新往回尽量多放，预算约 100 KB；放不下的部分会标明省略了多少条。
+- 去掉工具输出。工具调用只留一行，Codex 包在 `exec_command` 里的调用只留命令本身。
+- API key、令牌、私钥块、JWT 等替换成 `[REDACTED:类型]`。
+
+交接包不超过 96 KB 时，直接作为新会话的第一条消息；更大时，第一条消息里只给出文件路径。
+
+<p align="center">
+  <img src="assets/teri-reader.png" alt="teri 全文阅读视图" width="100%">
+</p>
+
+底部一行显示当前视图可用的按键。操作结果以浮动通知显示：普通通知 4 秒、错误通知 8 秒后自动收起。按 `?` 打开帮助。也支持鼠标滚轮。
+
+## 快捷键
+
+方向键、<kbd>Enter</kbd> 和 <kbd>Esc</kbd> 就能完成所有操作，字母键只是快捷方式。
+
+| 页面 | 按键 | 操作 |
+| --- | --- | --- |
+| 任意列表 | ↑ ↓ 或 j k | 上下移动选择；PgUp / PgDn、Home / End 翻页和跳到首尾 |
+| 项目 | → 或 l | 进入该项目的会话列表 |
+| 会话 | → 或 l | 打开全文 |
+| 会话 / 全文 | ← 或 h | 回到上一层 |
+| 项目 | Enter | 项目菜单：查看会话、新建 Claude / Codex 会话、归档全部、自动归档开关、移出名单 |
+| 会话 | Enter | 会话操作菜单 |
+| 菜单 | ↑ ↓ / Enter 或 → / Esc 或 ← | 选择 / 执行或进入子菜单 / 返回；数字键 1–9 直接跳到对应项 |
+| 确认框 | ← → / Enter / Esc | 在「取消」和「确定」之间切换 / 执行 / 取消；默认停在「取消」 |
+| 全文 | ← → | 跳到上一轮 / 下一轮提问 |
+| 全文 | t 或 Tab | 显示或隐藏工具调用和输出，保持阅读位置 |
+| 任意 | Esc | 关闭菜单、退出全文、清除搜索；在最外层退出 |
+
+<details>
+<summary>进阶快捷键</summary>
+
+| 页面 | 按键 | 操作 |
+| --- | --- | --- |
+| 会话 | `/` | 搜索标题、会话 ID、客户端和模型，多个词同时匹配 |
+| 会话 | c | 继续选中的会话 |
+| 会话 | t | 压缩后转到另一个产品继续 |
+| 会话 | e | 导出 |
+| 会话 | a | 立即归档 |
+| 会话 | d 或 Delete | 删除（先归档） |
+| 任意 | r 或 F5 | 重新扫描 |
+| 任意 | Tab | 切换项目 / 会话面板 |
+| 任意 | ? | 帮助 |
+| 任意 | q 或 Ctrl+C | 退出 |
+
+</details>
+
+## CLI（脚本 / cron）
+
+不带参数运行 `teri` 会加入当前目录并打开界面；带子命令时直接输出，不打开界面。
+
+| 命令 | 作用 |
+| --- | --- |
+| `teri` | 把当前目录加入管理名单并打开界面 |
+| `teri open` | 只打开界面，不加入当前目录 |
+| `teri add [目录]` | 加入管理名单 |
+| `teri rm [目录]` | 移出管理名单（不删除任何文件） |
+| `teri ls` | 项目、会话数、待归档数和最近活动 |
+| `teri sessions [目录]` | 列出项目下的会话：归档状态、客户端、ID、消息数、更新时间、大小、标题 |
+| `teri archive [--all] [--quiet]` | 归档当前项目（或全部项目）里有新内容的会话 |
+
+```bash
+teri ls
+teri sessions ~/projects/web-app
+# 每小时归档一次
+0 * * * * $HOME/.cargo/bin/teri archive --all --quiet
 ```
-cargo build --release --target x86_64-unknown-linux-musl
-install -m755 target/x86_64-unknown-linux-musl/release/teri ~/.local/bin/teri
+
+## 配置
+
+| 位置 | 内容 |
+| --- | --- |
+| `~/.local/share/teri/projects.json` | 管理名单和自动归档开关（遵循 `XDG_DATA_HOME`） |
+| `~/.local/share/teri/index-cache.json` | 会话元数据缓存，按文件大小和修改时间失效；删掉也无妨 |
+| `~/.local/share/teri/archive/` | `{claude,codex}/<会话ID>.jsonl.gz` 与同名 `.json`（原路径、字节数、SHA-256、统计） |
+| `~/.local/share/teri/packs/` | 压缩交接包 |
+| `~/teri-exports/<项目>/` | 导出文件 |
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `TERI_HOME` | 改变数据目录 |
+| `TERI_EXPORT_DIR` | 改变导出目录 |
+| `TERI_CLAUDE_BIN` / `TERI_CODEX_BIN` | 指定启动的 `claude` / `codex` 程序 |
+| `CLAUDE_CONFIG_DIR` / `CODEX_HOME` | 与 Claude Code / Codex 自己的含义一致，teri 从这里读会话 |
+
+原文件变短或被改写时，旧归档会改名保留，不会被覆盖。原文件消失后，会话仍然显示，标为 ◌，可以查看、导出或恢复。
+
+## 工作原理
+
+teri 不运行常驻进程，也不使用异步运行时。启动时，后台线程列出 `~/.claude/projects/*/*.jsonl` 和 `~/.codex/sessions/**/rollout-*.jsonl`。对缓存里没有、或大小和修改时间变了的文件，按行做轻量识别：先看行首的 `type` 字段，只解析消息和工具调用相关的行，跳过加密推理这类大块内容；多个文件并行处理。结果写入缓存，再与归档索引合并。界面用 Ratatui 绘制，预览只读文件末尾 256 KB。
+
+```mermaid
+flowchart LR
+    A[Claude Code<br/>~/.claude/projects] --> C[并行扫描<br/>大小 + mtime 缓存]
+    B[Codex<br/>~/.codex/sessions] --> C
+    C --> D[按 cwd 归到项目]
+    E[归档索引<br/>archive/*.json] --> D
+    D --> F[Ratatui 界面]
+    F -->|继续 / 新会话| G[claude / codex]
+    F -->|压缩| H[交接包]
+    F -->|归档 / 恢复| E
 ```
 
-源码：`src/model.rs`（项目名单、会话扫描、归档）、`src/ops.rs`（读取、导出、压缩、复制和移动、删除、启动命令）、`src/tui.rs`（界面）、`src/parse.rs`（Claude / Codex 记录解析）、`src/util.rs`（时间、脱敏、原子写入）。
+<details>
+<summary>项目结构</summary>
+
+```text
+assets/                        README 截图（虚构的演示会话）
+docs/使用说明.md               日常用法
+src/main.rs                    命令行入口与子命令
+src/tui.rs                     界面：面板、菜单、全文阅读、后台任务
+src/model.rs                   管理名单、会话扫描与缓存、归档与恢复
+src/ops.rs                     读取、导出、压缩交接包、复制和移动、删除、启动命令
+src/parse.rs                   Claude / Codex 原生记录 → 角色、类型、文本
+src/util.rs                    时间、原子写、密钥遮盖、UUID
+```
+
+</details>
+
+## 开发
+
+```bash
+cargo test --all-targets --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo build --release --locked
+```
+
+## 许可证
+
+[MIT](LICENSE)

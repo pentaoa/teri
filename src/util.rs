@@ -23,9 +23,7 @@ impl<T, E: Display> Ctx<T> for Result<T, E> {
 
 // ---------------------------------------------------------------- arguments
 
-const BOOL_FLAGS: &[&str] = &[
-    "all", "help", "tools", "quiet", "json", "no-tui",
-];
+const BOOL_FLAGS: &[&str] = &["all", "help", "tools", "quiet", "json", "no-tui"];
 
 pub struct Args {
     pub pos: Vec<String>,
@@ -35,7 +33,11 @@ pub struct Args {
 
 impl Args {
     pub fn parse(v: &[String]) -> Args {
-        let mut a = Args { pos: vec![], opts: vec![], flags: vec![] };
+        let mut a = Args {
+            pos: vec![],
+            opts: vec![],
+            flags: vec![],
+        };
         let mut i = 0;
         while i < v.len() {
             let s = &v[i];
@@ -63,13 +65,20 @@ impl Args {
         self.opts.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
     }
     pub fn all(&self, k: &str) -> Vec<&str> {
-        self.opts.iter().filter(|(n, _)| n == k).map(|(_, v)| v.as_str()).collect()
+        self.opts
+            .iter()
+            .filter(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+            .collect()
     }
     pub fn flag(&self, k: &str) -> bool {
         self.flags.iter().any(|f| f == k)
     }
     pub fn pos(&self, i: usize, what: &str) -> R<&str> {
-        self.pos.get(i).map(|s| s.as_str()).ok_or_else(|| format!("missing {what}"))
+        self.pos
+            .get(i)
+            .map(|s| s.as_str())
+            .ok_or_else(|| format!("missing {what}"))
     }
     pub fn num(&self, k: &str, default: u64) -> R<u64> {
         match self.opt(k) {
@@ -82,7 +91,10 @@ impl Args {
 // ---------------------------------------------------------------- time
 
 pub fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -126,7 +138,7 @@ pub fn iso_utc(ms: i64) -> String {
 pub fn tz_offset_ms() -> i64 {
     static OFF: OnceLock<i64> = OnceLock::new();
     *OFF.get_or_init(|| unsafe {
-        let t: libc::time_t = libc::time(std::ptr::null_mut());
+        let t = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         if libc::localtime_r(&t, &mut tm).is_null() {
             0
@@ -205,7 +217,14 @@ pub fn uuid_v4() -> String {
     b[12] = '4';
     b[16] = ['8', '9', 'a', 'b'][(b[16].to_digit(16).unwrap_or(0) % 4) as usize];
     let s: String = b.into_iter().collect();
-    format!("{}-{}-{}-{}-{}", &s[0..8], &s[8..12], &s[12..16], &s[16..20], &s[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &s[0..8],
+        &s[8..12],
+        &s[12..16],
+        &s[16..20],
+        &s[20..32]
+    )
 }
 
 /// UUID v7 (Codex thread ids are time-ordered).
@@ -218,7 +237,14 @@ pub fn uuid_v7() -> String {
     let v = u8::from_str_radix(&r[3..4], 16).unwrap_or(0);
     s.push(['8', '9', 'a', 'b'][(v % 4) as usize]);
     s.push_str(&r[4..19]);
-    format!("{}-{}-{}-{}-{}", &s[0..8], &s[8..12], &s[12..16], &s[16..20], &s[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &s[0..8],
+        &s[8..12],
+        &s[12..16],
+        &s[16..20],
+        &s[20..32]
+    )
 }
 
 pub fn compact_stamp(ms: i64) -> String {
@@ -304,7 +330,9 @@ pub fn rand_hex(n: usize) -> String {
 // ---------------------------------------------------------------- files
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 pub fn expand(p: &str) -> PathBuf {
@@ -321,10 +349,18 @@ pub fn expand(p: &str) -> PathBuf {
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let tmp = dir.join(format!(".{name}.tmp{}", std::process::id()));
     {
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
     }
@@ -342,7 +378,9 @@ pub fn mkdir_private(p: &Path) -> io::Result<()> {
 
 pub fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> R<Option<T>> {
     match fs::read(p) {
-        Ok(b) => serde_json::from_slice(&b).map(Some).ctx(format!("parse {}", p.display())),
+        Ok(b) => serde_json::from_slice(&b)
+            .map(Some)
+            .ctx(format!("parse {}", p.display())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("read {}: {e}", p.display())),
     }
@@ -420,15 +458,27 @@ pub fn redact(s: &str) -> (String, usize) {
         // In JSON-escaped text a secret often follows an escape such as \n or \t.
         let tok = |p: &str| format!(r"(^|[^A-Za-z0-9_\-]|\\[nrtbf])({p})([^A-Za-z0-9_\-]|$)");
         [
-            ("private_key", r"()(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)()".to_string()),
+            (
+                "private_key",
+                r"()(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)()".to_string(),
+            ),
             ("anthropic_key", tok(r"sk-ant-[A-Za-z0-9_\-]{20,200}")),
-            ("openai_key", tok(r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,200}")),
-            ("github_token", tok(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,100}|github_pat_[A-Za-z0-9_]{30,200}")),
+            (
+                "openai_key",
+                tok(r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,200}"),
+            ),
+            (
+                "github_token",
+                tok(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,100}|github_pat_[A-Za-z0-9_]{30,200}"),
+            ),
             ("aws_key", tok(r"AKIA[0-9A-Z]{16}")),
             ("slack_token", tok(r"xox[abprs]-[A-Za-z0-9\-]{10,200}")),
             ("tailscale_key", tok(r"tskey-[A-Za-z0-9\-]{16,200}")),
-                        ("bearer", r"(?i)()(bearer\s+[A-Za-z0-9._~+/\-]{24,500}=*)()".to_string()),
-            ("jwt", tok(r"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}")),
+            ("bearer", r"(?i)()(bearer\s+[A-Za-z0-9._~+/\-]{24,500}=*)()".to_string()),
+            (
+                "jwt",
+                tok(r"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
+            ),
         ]
         .into_iter()
         .map(|(n, p)| (Regex::new(&p).expect("redaction pattern"), n))
@@ -458,11 +508,27 @@ pub fn redact(s: &str) -> (String, usize) {
 
 /// Files that must never enter an archive or checkpoint.
 pub fn is_credential_path(p: &Path) -> bool {
-    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     let exact = [
-        "auth.json", ".netrc", ".npmrc", ".pypirc", "credentials", "credentials.json", ".git-credentials",
-        "token", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "known_hosts", "authorized_keys",
-        "tailscaled.state", "keyfile",
+        "auth.json",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "credentials",
+        "credentials.json",
+        ".git-credentials",
+        "token",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "known_hosts",
+        "authorized_keys",
+        "tailscaled.state",
+        "keyfile",
     ];
     if exact.contains(&name.as_str()) {
         return true;
@@ -470,14 +536,32 @@ pub fn is_credential_path(p: &Path) -> bool {
     if name == ".env" || name.starts_with(".env.") || name.ends_with(".env") {
         return true;
     }
-    let exts = [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".asc", ".gpg"];
+    let exts = [
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        ".kdbx",
+        ".asc",
+        ".gpg",
+    ];
     if exts.iter().any(|e| name.ends_with(e)) {
         return true;
     }
     if name.starts_with("id_") && !name.contains('.') {
         return true;
     }
-    let words = ["secret", "credential", "apikey", "api_key", "api-key", "private_key", "service-account"];
+    let words = [
+        "secret",
+        "credential",
+        "apikey",
+        "api_key",
+        "api-key",
+        "private_key",
+        "service-account",
+    ];
     if words.iter().any(|w| name.contains(w)) {
         return true;
     }
@@ -509,7 +593,12 @@ mod tests {
     }
     #[test]
     fn opaque_blobs_untouched() {
-        let blob = format!("{{\"encrypted_content\":\"gAAAAB{}task-{}xsk-{}\"}}", "A".repeat(50), "b".repeat(300), "Z_".repeat(400));
+        let blob = format!(
+            "{{\"encrypted_content\":\"gAAAAB{}task-{}xsk-{}\"}}",
+            "A".repeat(50),
+            "b".repeat(300),
+            "Z_".repeat(400)
+        );
         let (r, n) = redact(&blob);
         assert_eq!(n, 0);
         assert_eq!(r, blob);
@@ -537,7 +626,7 @@ mod tests {
         assert_eq!(a.len(), 36);
         assert_eq!(&a[14..15], "4");
         assert_eq!(&b[14..15], "7");
-        assert!(b > "019".to_string());
+        assert!(b.as_str() > "019");
     }
     #[test]
     fn url_codec() {

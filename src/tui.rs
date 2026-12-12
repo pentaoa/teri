@@ -10,7 +10,8 @@ use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Sparkline, Table, TableState,
+    Block, BorderType, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Sparkline, Table, TableState,
 };
 use ratatui::{DefaultTerminal, Frame};
 use std::process::Command;
@@ -45,7 +46,13 @@ fn badge(c: Client) -> Span<'static> {
         Client::Claude => " CL ",
         Client::Codex => " CX ",
     };
-    Span::styled(t, Style::new().fg(Color::Rgb(24, 24, 37)).bg(client_color(c)).add_modifier(Modifier::BOLD))
+    Span::styled(
+        t,
+        Style::new()
+            .fg(Color::Rgb(24, 24, 37))
+            .bg(client_color(c))
+            .add_modifier(Modifier::BOLD),
+    )
 }
 
 fn arch_glyph(a: Arch) -> Span<'static> {
@@ -170,7 +177,11 @@ fn msg_lines(c: Client, msgs: &[Msg], width: usize, max_body: usize) -> (Vec<Lin
             "tool_call" => Style::new().fg(Color::Rgb(186, 176, 140)),
             _ => Style::new().fg(TEXT),
         };
-        let text = if m.kind == "tool_call" { ops::tool_summary(&m.text) } else { m.text.clone() };
+        let text = if m.kind == "tool_call" {
+            ops::tool_summary(&m.text)
+        } else {
+            m.text.clone()
+        };
         let mut body = wrap(text.trim(), width.saturating_sub(2));
         if body.len() > max_body {
             let more = body.len() - max_body;
@@ -228,13 +239,34 @@ struct Item {
 }
 
 fn item(icon: &'static str, label: impl Into<String>, hint: impl Into<String>, act: Act) -> Item {
-    Item { icon, label: label.into(), hint: hint.into(), act, enabled: true }
+    Item {
+        icon,
+        label: label.into(),
+        hint: hint.into(),
+        act,
+        enabled: true,
+    }
 }
 
 enum Modal {
-    Menu { title: String, items: Vec<Item>, sel: usize },
-    Confirm { title: String, body: Vec<String>, yes: String, act: Act, sel: usize },
-    Info { title: String, lines: Vec<String>, actions: Vec<Item>, sel: usize },
+    Menu {
+        title: String,
+        items: Vec<Item>,
+        sel: usize,
+    },
+    Confirm {
+        title: String,
+        body: Vec<String>,
+        yes: String,
+        act: Act,
+        sel: usize,
+    },
+    Info {
+        title: String,
+        lines: Vec<String>,
+        actions: Vec<Item>,
+        sel: usize,
+    },
     Help,
 }
 
@@ -293,21 +325,33 @@ impl App {
     fn new(reg: Registry, start: Option<usize>, toast: Option<String>) -> App {
         let (tx, rx) = channel();
         let mut pstate = ListState::default();
-        pstate.select(if reg.projects.is_empty() { None } else { Some(start.unwrap_or(0)) });
+        pstate.select(if reg.projects.is_empty() {
+            None
+        } else {
+            Some(start.unwrap_or(0))
+        });
         let mut sstate = TableState::default();
         sstate.select(Some(0));
         App {
             reg,
             all: vec![],
             lists: vec![],
-            focus: if start.is_some() { Focus::Sessions } else { Focus::Projects },
+            focus: if start.is_some() {
+                Focus::Sessions
+            } else {
+                Focus::Projects
+            },
             pstate,
             sstate,
             filter: String::new(),
             filtering: false,
             modals: vec![],
             viewer: None,
-            toast: toast.map(|t| Toast { text: t, ok: true, at: Instant::now() }),
+            toast: toast.map(|t| Toast {
+                text: t,
+                ok: true,
+                at: Instant::now(),
+            }),
             busy: Some("扫描会话…".into()),
             scanned: false,
             tx,
@@ -344,7 +388,14 @@ impl App {
             }
             let Some(pi) = self.reg.find(&s.meta.cwd) else { continue };
             if !f.is_empty() {
-                let hay = format!("{} {} {} {}", s.meta.title, s.meta.id, s.client.key(), s.meta.model.clone().unwrap_or_default()).to_lowercase();
+                let hay = format!(
+                    "{} {} {} {}",
+                    s.meta.title,
+                    s.meta.id,
+                    s.client.key(),
+                    s.meta.model.clone().unwrap_or_default()
+                )
+                .to_lowercase();
                 if !f.split_whitespace().all(|w| hay.contains(w)) {
                     continue;
                 }
@@ -354,7 +405,11 @@ impl App {
         self.lists = lists;
         if let Some(pi) = self.pstate.selected() {
             if pi >= self.reg.projects.len() {
-                self.pstate.select(if self.reg.projects.is_empty() { None } else { Some(self.reg.projects.len() - 1) });
+                self.pstate.select(if self.reg.projects.is_empty() {
+                    None
+                } else {
+                    Some(self.reg.projects.len() - 1)
+                });
             }
         } else if !self.reg.projects.is_empty() {
             self.pstate.select(Some(0));
@@ -371,7 +426,11 @@ impl App {
         self.pstate.selected().and_then(|i| self.reg.projects.get(i))
     }
     fn cur_list(&self) -> Vec<usize> {
-        self.pstate.selected().and_then(|i| self.lists.get(i)).cloned().unwrap_or_default()
+        self.pstate
+            .selected()
+            .and_then(|i| self.lists.get(i))
+            .cloned()
+            .unwrap_or_default()
     }
     fn cur_session(&self) -> Option<&Session> {
         let list = self.pstate.selected().and_then(|i| self.lists.get(i))?;
@@ -380,7 +439,11 @@ impl App {
     }
 
     fn say(&mut self, text: impl Into<String>, ok: bool) {
-        self.toast = Some(Toast { text: text.into(), ok, at: Instant::now() });
+        self.toast = Some(Toast {
+            text: text.into(),
+            ok,
+            at: Instant::now(),
+        });
     }
 
     fn poll_bg(&mut self) {
@@ -439,7 +502,11 @@ impl App {
                 }
             }
             let msg = if err.is_empty() {
-                if quiet { format!("自动归档了 {ok} 个有新内容的会话") } else { format!("已归档 {ok} 个会话") }
+                if quiet {
+                    format!("自动归档了 {ok} 个有新内容的会话")
+                } else {
+                    format!("已归档 {ok} 个会话")
+                }
             } else {
                 format!("归档 {ok} 个，失败 {}：{}", err.len(), err.join("；"))
             };
@@ -494,22 +561,52 @@ impl App {
         let mut items = vec![
             Item {
                 enabled: !only,
-                ..item("▶", format!("继续这个会话（{}）", s.client.label()), if only { "先从归档恢复".to_string() } else { "原生恢复".to_string() }, Act::Resume)
+                ..item(
+                    "▶",
+                    format!("继续这个会话（{}）", s.client.label()),
+                    if only {
+                        "先从归档恢复".to_string()
+                    } else {
+                        "原生恢复".to_string()
+                    },
+                    Act::Resume,
+                )
             },
             item("≡", "查看全文", "→", Act::View),
-            item("⇄", format!("压缩后转到 {} 继续", other.label()), "跨产品交接", Act::Continue(other)),
-            item("↻", format!("压缩后开新的 {} 会话", s.client.label()), "上下文太长时用", Act::Continue(s.client)),
+            item(
+                "⇄",
+                format!("压缩后转到 {} 继续", other.label()),
+                "跨产品交接",
+                Act::Continue(other),
+            ),
+            item(
+                "↻",
+                format!("压缩后开新的 {} 会话", s.client.label()),
+                "上下文太长时用",
+                Act::Continue(s.client),
+            ),
             item("✎", "只生成压缩包", "不启动会话", Act::PackOnly),
             item("⇩", "导出…", "Markdown / JSONL", Act::ExportMenu),
-            Item { enabled: others, ..item("⧉", "复制到其他项目…", "保留原会话", Act::CopyMenu) },
-            Item { enabled: others, ..item("➜", "移动到其他项目…", "原会话归档后删除", Act::MoveMenu) },
+            Item {
+                enabled: others,
+                ..item("⧉", "复制到其他项目…", "保留原会话", Act::CopyMenu)
+            },
+            Item {
+                enabled: others,
+                ..item("➜", "移动到其他项目…", "原会话归档后删除", Act::MoveMenu)
+            },
         ];
         if only {
             items.push(item("↺", "从归档恢复", "写回原位置", Act::Restore));
         } else {
             items.push(Item {
                 enabled: s.arch != Arch::Current,
-                ..item("▣", "立即归档", if s.arch == Arch::Current { "已是最新" } else { "" }, Act::Archive)
+                ..item(
+                    "▣",
+                    "立即归档",
+                    if s.arch == Arch::Current { "已是最新" } else { "" },
+                    Act::Archive,
+                )
             });
             items.push(item("✕", "删除", "先归档再删", Act::Delete));
         }
@@ -525,10 +622,19 @@ impl App {
             item("+", "新建 Claude 会话", "在项目目录启动", Act::ProjNew(Client::Claude)),
             item("+", "新建 Codex 会话", "在项目目录启动", Act::ProjNew(Client::Codex)),
             item("▣", "归档全部会话", "只处理有新内容的", Act::ProjArchiveAll),
-            item("⚙", format!("自动归档：{}", if auto { "开" } else { "关" }), "启动 teri 时归档有新内容的会话", Act::ProjAutoArchive),
+            item(
+                "⚙",
+                format!("自动归档：{}", if auto { "开" } else { "关" }),
+                "启动 teri 时归档有新内容的会话",
+                Act::ProjAutoArchive,
+            ),
             item("✕", "移出管理名单", "不删除任何文件", Act::ProjRemove),
         ];
-        self.modals.push(Modal::Menu { title: p.name.clone(), items, sel: 0 });
+        self.modals.push(Modal::Menu {
+            title: p.name.clone(),
+            items,
+            sel: 0,
+        });
     }
 
     fn pick_project_menu(&mut self, mv: bool) {
@@ -539,10 +645,25 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != cur)
-            .map(|(i, p)| item("›", p.name.clone(), p.path.clone(), if mv { Act::MoveTo(i) } else { Act::CopyTo(i) }))
+            .map(|(i, p)| {
+                item(
+                    "›",
+                    p.name.clone(),
+                    p.path.clone(),
+                    if mv { Act::MoveTo(i) } else { Act::CopyTo(i) },
+                )
+            })
             .collect();
-        let title = if mv { "移动到哪个项目" } else { "复制到哪个项目" };
-        self.modals.push(Modal::Menu { title: title.into(), items, sel: 0 });
+        let title = if mv {
+            "移动到哪个项目"
+        } else {
+            "复制到哪个项目"
+        };
+        self.modals.push(Modal::Menu {
+            title: title.into(),
+            items,
+            sel: 0,
+        });
     }
 
     fn run_cmd(&mut self, cmd: Command, banner: String) {
@@ -581,7 +702,13 @@ impl App {
                     Ok((path, text, _)) => {
                         let prompt = ops::seed_prompt(s.client, to, &path, &text);
                         let c = ops::new_cmd(to, &proj_dir, Some(&prompt));
-                        let banner = format!("teri › 把 {} 会话 {} 压缩为 {}，在 {} 新会话里继续", s.client.label(), s.short_id(), human_size(text.len() as u64), to.label());
+                        let banner = format!(
+                            "teri › 把 {} 会话 {} 压缩为 {}，在 {} 新会话里继续",
+                            s.client.label(),
+                            s.short_id(),
+                            human_size(text.len() as u64),
+                            to.label()
+                        );
                         self.run_cmd(c, banner);
                     }
                     Err(e) => self.say(format!("生成压缩包失败：{e}"), false),
@@ -595,7 +722,11 @@ impl App {
                         "压缩包已生成",
                         vec![
                             format!("{}（原会话 {}）", human_size(text.len() as u64), human_size(s.size)),
-                            if n > 0 { format!("已遮盖 {n} 处疑似密钥") } else { "未发现疑似密钥".into() },
+                            if n > 0 {
+                                format!("已遮盖 {n} 处疑似密钥")
+                            } else {
+                                "未发现疑似密钥".into()
+                            },
                         ],
                         path.display().to_string(),
                     ),
@@ -620,7 +751,11 @@ impl App {
                             "已导出",
                             vec![
                                 format!("{} · {}", k.label(), human_size(size)),
-                                if n > 0 { format!("已遮盖 {n} 处疑似密钥") } else { "未发现疑似密钥".into() },
+                                if n > 0 {
+                                    format!("已遮盖 {n} 处疑似密钥")
+                                } else {
+                                    "未发现疑似密钥".into()
+                                },
                             ],
                             p.display().to_string(),
                         );
@@ -633,14 +768,19 @@ impl App {
             Act::CopyTo(t) | Act::MoveTo(t) => {
                 let mv = matches!(a, Act::MoveTo(_));
                 let (Some(s), Some(p)) = (sess, proj) else { return };
-                let Some(tp) = self.reg.projects.get(t).cloned() else { return };
+                let Some(tp) = self.reg.projects.get(t).cloned() else {
+                    return;
+                };
                 self.modals.clear();
                 // a session may live in a sub-directory of the project; map relative to the project root
                 match ops::copy_to(&s, &p.path, &tp.path) {
                     Ok((id, _)) => {
                         if mv && s.path.is_some() {
                             match ops::delete(&s) {
-                                Ok(()) => self.say(format!("已移动到 {}，新会话 {}（原会话已归档）", tp.name, &id[..8]), true),
+                                Ok(()) => self.say(
+                                    format!("已移动到 {}，新会话 {}（原会话已归档）", tp.name, &id[..8]),
+                                    true,
+                                ),
                                 Err(e) => self.say(format!("已复制到 {}，但原会话没有删除：{e}", tp.name), false),
                             }
                         } else {
@@ -723,7 +863,12 @@ impl App {
                 let Some(p) = proj else { return };
                 self.modals.push(Modal::Confirm {
                     title: "移出管理名单".into(),
-                    body: vec![p.name.clone(), tilde(&p.path), String::new(), "只是不再显示；会话文件和归档都不动。".into()],
+                    body: vec![
+                        p.name.clone(),
+                        tilde(&p.path),
+                        String::new(),
+                        "只是不再显示；会话文件和归档都不动。".into(),
+                    ],
                     yes: "移出".into(),
                     act: Act::DoProjRemove,
                     sel: 0,
@@ -749,7 +894,10 @@ impl App {
         self.modals.push(Modal::Info {
             title: title.into(),
             lines,
-            actions: vec![item("≡", "用分页器打开", "", Act::OpenPath(path)), item("✓", "好", "", Act::Close)],
+            actions: vec![
+                item("≡", "用分页器打开", "", Act::OpenPath(path)),
+                item("✓", "好", "", Act::Close),
+            ],
             sel: 1,
         });
     }
@@ -803,7 +951,11 @@ impl App {
             },
             KeyCode::Left | KeyCode::Char('h') => self.focus = Focus::Projects,
             KeyCode::Tab | KeyCode::BackTab => {
-                self.focus = if self.focus == Focus::Projects { Focus::Sessions } else { Focus::Projects }
+                self.focus = if self.focus == Focus::Projects {
+                    Focus::Sessions
+                } else {
+                    Focus::Projects
+                }
             }
             KeyCode::Enter => match self.focus {
                 Focus::Projects => self.project_menu(),
@@ -870,7 +1022,10 @@ impl App {
             Modal::Help => {
                 self.modals.pop();
             }
-            Modal::Menu { items, sel, .. } | Modal::Info { actions: items, sel, .. } => {
+            Modal::Menu { items, sel, .. }
+            | Modal::Info {
+                actions: items, sel, ..
+            } => {
                 let n = items.len();
                 match k.code {
                     KeyCode::Up | KeyCode::Char('k') => *sel = if *sel == 0 { n.saturating_sub(1) } else { *sel - 1 },
@@ -948,7 +1103,11 @@ impl App {
                     if let Ok(m) = ops::messages(&s, tools) {
                         let v = self.viewer.as_mut().unwrap();
                         // keep roughly the same place
-                        v.anchor = if cur >= max { Some(1.0) } else { Some(cur as f64 / v.lines.len().max(1) as f64) };
+                        v.anchor = if cur >= max {
+                            Some(1.0)
+                        } else {
+                            Some(cur as f64 / v.lines.len().max(1) as f64)
+                        };
                         v.msgs = m;
                         v.tools = tools;
                         v.width = 0;
@@ -967,7 +1126,8 @@ impl App {
 
     fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
-        let [head, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(1)]).areas(area);
+        let [head, body, foot] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(1)]).areas(area);
         self.draw_header(f, head);
         if self.viewer.is_some() {
             self.draw_viewer(f, body);
@@ -992,7 +1152,13 @@ impl App {
     fn draw_header(&self, f: &mut Frame, a: Rect) {
         let n_sess: usize = self.lists.iter().map(|l| l.len()).sum();
         let mut l = vec![
-            Span::styled(" teri ", Style::new().fg(Color::Rgb(24, 24, 37)).bg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " teri ",
+                Style::new()
+                    .fg(Color::Rgb(24, 24, 37))
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(format!("  {} 个项目", self.reg.projects.len()), Style::new().fg(TEXT)),
             Span::styled("  ·  ", Style::new().fg(BORDER)),
             Span::styled(format!("{n_sess} 个会话"), Style::new().fg(TEXT)),
@@ -1007,7 +1173,10 @@ impl App {
         let mut right = vec![];
         if let Some(b) = &self.busy {
             const SP: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-            right.push(Span::styled(format!("{} {b}   ", SP[(self.tick as usize) % 10]), Style::new().fg(YELLOW)));
+            right.push(Span::styled(
+                format!("{} {b}   ", SP[(self.tick as usize) % 10]),
+                Style::new().fg(YELLOW),
+            ));
         }
         right.push(Span::styled(clock, Style::new().fg(MUTED)));
         f.render_widget(Paragraph::new(Line::from(l)), a);
@@ -1016,7 +1185,13 @@ impl App {
 
     fn draw_projects(&mut self, f: &mut Frame, a: Rect) {
         let focused = self.focus == Focus::Projects && self.viewer.is_none();
-        let block = boxed(vec![Span::styled("¹", Style::new().fg(ACCENT)), Span::styled("项目", Style::new().fg(TEXT).bold())], focused);
+        let block = boxed(
+            vec![
+                Span::styled("¹", Style::new().fg(ACCENT)),
+                Span::styled("项目", Style::new().fg(TEXT).bold()),
+            ],
+            focused,
+        );
         if self.reg.projects.is_empty() {
             let t = vec![
                 Line::default(),
@@ -1038,14 +1213,31 @@ impl App {
             .map(|(i, p)| {
                 let list = self.lists.get(i);
                 let n = list.map(|l| l.len()).unwrap_or(0);
-                let pending = list.map(|l| l.iter().filter(|&&j| matches!(self.all[j].arch, Arch::Stale | Arch::None)).count()).unwrap_or(0);
+                let pending = list
+                    .map(|l| {
+                        l.iter()
+                            .filter(|&&j| matches!(self.all[j].arch, Arch::Stale | Arch::None))
+                            .count()
+                    })
+                    .unwrap_or(0);
                 let cnt = if self.scanned { format!("{n}") } else { "…".into() };
                 let name = fit(&p.name, inner_w.saturating_sub(cnt.len() + 3));
                 let pad = inner_w.saturating_sub(str_width(&name) + cnt.len() + 1);
-                let mut l1 = vec![Span::styled(name, Style::new().fg(TEXT).bold()), Span::raw(" ".repeat(pad))];
+                let mut l1 = vec![
+                    Span::styled(name, Style::new().fg(TEXT).bold()),
+                    Span::raw(" ".repeat(pad)),
+                ];
                 l1.push(Span::styled(cnt, Style::new().fg(ACCENT)));
-                let dot = if pending > 0 { Span::styled("◐", Style::new().fg(YELLOW)) } else { Span::styled("●", Style::new().fg(GREEN)) };
-                let l2 = vec![dot, Span::raw(" "), Span::styled(fit(&tilde(&p.path), inner_w.saturating_sub(2)), Style::new().fg(MUTED))];
+                let dot = if pending > 0 {
+                    Span::styled("◐", Style::new().fg(YELLOW))
+                } else {
+                    Span::styled("●", Style::new().fg(GREEN))
+                };
+                let l2 = vec![
+                    dot,
+                    Span::raw(" "),
+                    Span::styled(fit(&tilde(&p.path), inner_w.saturating_sub(2)), Style::new().fg(MUTED)),
+                ];
                 ListItem::new(vec![Line::from(l1), Line::from(l2)])
             })
             .collect();
@@ -1079,7 +1271,10 @@ impl App {
             ],
             false,
         );
-        let sp = Sparkline::default().block(block).data(&data).style(Style::new().fg(GREEN));
+        let sp = Sparkline::default()
+            .block(block)
+            .data(&data)
+            .style(Style::new().fg(GREEN));
         f.render_widget(sp, a);
     }
 
@@ -1110,35 +1305,62 @@ impl App {
             } else {
                 "这个项目下还没有 Claude / Codex 会话"
             };
-            f.render_widget(Paragraph::new(vec![Line::default(), Line::styled(msg, Style::new().fg(MUTED))]).alignment(Alignment::Center).block(block), a);
+            f.render_widget(
+                Paragraph::new(vec![Line::default(), Line::styled(msg, Style::new().fg(MUTED))])
+                    .alignment(Alignment::Center)
+                    .block(block),
+                a,
+            );
             return;
         }
         let now = now_ms();
+        let sel = self.sstate.selected();
+        let sel_bg = if focused { BG_SEL } else { Color::Rgb(38, 40, 56) };
         let rows: Vec<Row> = list
             .iter()
-            .map(|&i| {
+            .enumerate()
+            .map(|(ri, &i)| {
                 let s = &self.all[i];
                 let dim = s.arch == Arch::Only;
                 let ts = Style::new().fg(if dim { MUTED } else { TEXT });
                 Row::new(vec![
                     Cell::from(Line::from(vec![badge(s.client)])),
                     Cell::from(Span::styled(s.title(), ts)),
-                    Cell::from(Line::from(Span::styled(format!("{}", s.meta.msgs), Style::new().fg(ACCENT))).alignment(Alignment::Right)),
+                    Cell::from(
+                        Line::from(Span::styled(format!("{}", s.meta.msgs), Style::new().fg(ACCENT)))
+                            .alignment(Alignment::Right),
+                    ),
                     Cell::from(Span::styled(ago(s.meta.last_ts, now), Style::new().fg(MUTED))),
-                    Cell::from(Line::from(Span::styled(human_size(s.size), Style::new().fg(MUTED))).alignment(Alignment::Right)),
+                    Cell::from(
+                        Line::from(Span::styled(human_size(s.size), Style::new().fg(MUTED)))
+                            .alignment(Alignment::Right),
+                    ),
                     Cell::from(arch_glyph(s.arch)),
                 ])
+                // patch only the row background, so the CL/CX badge keeps its own colour
+                .style(if sel == Some(ri) {
+                    Style::new().bg(sel_bg)
+                } else {
+                    Style::new()
+                })
             })
             .collect();
-        let header = Row::new(vec!["", "标题", "消息", "更新", "大小", ""]).style(Style::new().fg(MUTED).add_modifier(Modifier::UNDERLINED));
+        let header = Row::new(vec!["", "标题", "消息", "更新", "大小", ""])
+            .style(Style::new().fg(MUTED).add_modifier(Modifier::UNDERLINED));
         let t = Table::new(
             rows,
-            [Constraint::Length(4), Constraint::Min(10), Constraint::Length(5), Constraint::Length(12), Constraint::Length(8), Constraint::Length(1)],
+            [
+                Constraint::Length(4),
+                Constraint::Min(10),
+                Constraint::Length(5),
+                Constraint::Length(12),
+                Constraint::Length(8),
+                Constraint::Length(1),
+            ],
         )
         .header(header)
         .block(block)
         .column_spacing(1)
-        .row_highlight_style(Style::new().bg(if focused { BG_SEL } else { Color::Rgb(38, 40, 56) }))
         .highlight_symbol(if focused { "▌" } else { " " });
         f.render_stateful_widget(t, a, &mut self.sstate);
         let n = list.len();
@@ -1146,8 +1368,15 @@ impl App {
         if n > vis {
             let mut sb = ScrollbarState::new(n.saturating_sub(vis)).position(self.sstate.offset());
             f.render_stateful_widget(
-                Scrollbar::new(ScrollbarOrientation::VerticalRight).begin_symbol(None).end_symbol(None).thumb_style(Style::new().fg(ACCENT)).track_style(Style::new().fg(BORDER)),
-                a.inner(Margin { vertical: 1, horizontal: 0 }),
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .thumb_style(Style::new().fg(ACCENT))
+                    .track_style(Style::new().fg(BORDER)),
+                a.inner(Margin {
+                    vertical: 1,
+                    horizontal: 0,
+                }),
                 &mut sb,
             );
         }
@@ -1156,7 +1385,16 @@ impl App {
     fn draw_preview(&mut self, f: &mut Frame, a: Rect) {
         self.ensure_preview();
         let Some(s) = self.cur_session().cloned() else {
-            f.render_widget(boxed(vec![Span::styled("⁴", Style::new().fg(ACCENT)), Span::styled("预览", Style::new().fg(TEXT).bold())], false), a);
+            f.render_widget(
+                boxed(
+                    vec![
+                        Span::styled("⁴", Style::new().fg(ACCENT)),
+                        Span::styled("预览", Style::new().fg(TEXT).bold()),
+                    ],
+                    false,
+                ),
+                a,
+            );
             return;
         };
         let mut t = vec![
@@ -1170,7 +1408,10 @@ impl App {
         if let Some(b) = &s.meta.branch {
             t.push(Span::styled(format!("· ⎇ {b} "), Style::new().fg(MUTED)));
         }
-        t.push(Span::styled(format!("· {} 次工具 ", s.meta.tools), Style::new().fg(MUTED)));
+        t.push(Span::styled(
+            format!("· {} 次工具 ", s.meta.tools),
+            Style::new().fg(MUTED),
+        ));
         t.push(arch_glyph(s.arch));
         t.push(Span::styled(format!(" {}", arch_text(s.arch)), Style::new().fg(MUTED)));
         let block = boxed(t, false);
@@ -1193,11 +1434,17 @@ impl App {
             vec![
                 Span::styled(v.client.label(), Style::new().fg(client_color(v.client)).bold()),
                 Span::styled(format!(" {} ", fit(&v.title, 60)), Style::new().fg(TEXT)),
-                Span::styled(if v.tools { "· 含工具 " } else { "· 只看对话 " }, Style::new().fg(MUTED)),
+                Span::styled(
+                    if v.tools { "· 含工具 " } else { "· 只看对话 " },
+                    Style::new().fg(MUTED),
+                ),
             ],
             true,
         );
-        let inner = block.inner(a).inner(Margin { vertical: 0, horizontal: 1 });
+        let inner = block.inner(a).inner(Margin {
+            vertical: 0,
+            horizontal: 1,
+        });
         f.render_widget(block, a);
         let w = inner.width as usize;
         if v.width != w {
@@ -1209,7 +1456,11 @@ impl App {
         v.height = inner.height as usize;
         let max = v.lines.len().saturating_sub(v.height);
         if let Some(frac) = v.anchor.take() {
-            v.scroll = if frac >= 1.0 { max } else { (frac * v.lines.len() as f64) as usize };
+            v.scroll = if frac >= 1.0 {
+                max
+            } else {
+                (frac * v.lines.len() as f64) as usize
+            };
         }
         v.scroll = v.scroll.min(max);
         let shown: Vec<Line> = v.lines.iter().skip(v.scroll).take(v.height).cloned().collect();
@@ -1217,17 +1468,32 @@ impl App {
         if v.lines.len() > v.height {
             let mut sb = ScrollbarState::new(max).position(v.scroll);
             f.render_stateful_widget(
-                Scrollbar::new(ScrollbarOrientation::VerticalRight).begin_symbol(None).end_symbol(None).thumb_style(Style::new().fg(ACCENT)).track_style(Style::new().fg(BORDER)),
-                a.inner(Margin { vertical: 1, horizontal: 0 }),
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .thumb_style(Style::new().fg(ACCENT))
+                    .track_style(Style::new().fg(BORDER)),
+                a.inner(Margin {
+                    vertical: 1,
+                    horizontal: 0,
+                }),
                 &mut sb,
             );
         }
-        let pct = if max == 0 { 100 } else { v.scroll * 100 / max };
+        let pct = (v.scroll * 100).checked_div(max).unwrap_or(100);
         let turn = v.users.iter().filter(|&&u| u <= v.scroll + 1).count();
         let pos = format!(" 第 {turn}/{} 轮 · {pct}% ", v.users.len());
         let pw = str_width(&pos) as u16;
         if a.width > pw + 4 {
-            f.render_widget(Paragraph::new(Span::styled(pos, Style::new().fg(MUTED))), Rect { x: a.x + a.width - pw - 2, y: a.y + a.height - 1, width: pw, height: 1 });
+            f.render_widget(
+                Paragraph::new(Span::styled(pos, Style::new().fg(MUTED))),
+                Rect {
+                    x: a.x + a.width - pw - 2,
+                    y: a.y + a.height - 1,
+                    width: pw,
+                    height: 1,
+                },
+            );
         }
     }
 
@@ -1238,18 +1504,43 @@ impl App {
                 _ => vec![("↑↓", "选择"), ("⏎/→", "确定"), ("Esc/←", "返回")],
             }
         } else if self.viewer.is_some() {
-            vec![("↑↓", "滚动"), ("←→", "上/下一轮提问"), ("PgUp/PgDn", "翻页"), ("t", "工具调用"), ("⏎", "操作"), ("Esc", "返回")]
+            vec![
+                ("↑↓", "滚动"),
+                ("←→", "上/下一轮提问"),
+                ("PgUp/PgDn", "翻页"),
+                ("t", "工具调用"),
+                ("⏎", "操作"),
+                ("Esc", "返回"),
+            ]
         } else if self.filtering {
             vec![("输入", "过滤"), ("⏎", "完成"), ("Esc", "清除")]
         } else {
             match self.focus {
-                Focus::Projects => vec![("↑↓", "选择"), ("→", "会话"), ("⏎", "项目操作"), ("/", "搜索"), ("?", "帮助"), ("Esc", "退出")],
-                Focus::Sessions => vec![("↑↓", "选择"), ("→", "全文"), ("⏎", "操作"), ("←", "项目"), ("/", "搜索"), ("?", "帮助"), ("Esc", "返回")],
+                Focus::Projects => vec![
+                    ("↑↓", "选择"),
+                    ("→", "会话"),
+                    ("⏎", "项目操作"),
+                    ("/", "搜索"),
+                    ("?", "帮助"),
+                    ("Esc", "退出"),
+                ],
+                Focus::Sessions => vec![
+                    ("↑↓", "选择"),
+                    ("→", "全文"),
+                    ("⏎", "操作"),
+                    ("←", "项目"),
+                    ("/", "搜索"),
+                    ("?", "帮助"),
+                    ("Esc", "返回"),
+                ],
             }
         };
         let mut sp = vec![Span::raw(" ")];
         for (k, d) in keys {
-            sp.push(Span::styled(format!(" {k} "), Style::new().fg(Color::Rgb(24, 24, 37)).bg(MUTED)));
+            sp.push(Span::styled(
+                format!(" {k} "),
+                Style::new().fg(Color::Rgb(24, 24, 37)).bg(MUTED),
+            ));
             sp.push(Span::styled(format!(" {d}  "), Style::new().fg(MUTED)));
         }
         f.render_widget(Paragraph::new(Line::from(sp)), a);
@@ -1265,12 +1556,27 @@ impl App {
         let lines = wrap(&t.text, maxw.saturating_sub(4));
         let w = lines.iter().map(|l| str_width(l)).max().unwrap_or(0) as u16 + 4;
         let h = lines.len() as u16 + 2;
-        let r = Rect { x: area.x + area.width.saturating_sub(w + 2), y: area.y + area.height.saturating_sub(h + 1), width: w.min(area.width), height: h.min(area.height) };
+        let r = Rect {
+            x: area.x + area.width.saturating_sub(w + 2),
+            y: area.y + area.height.saturating_sub(h + 1),
+            width: w.min(area.width),
+            height: h.min(area.height),
+        };
         let c = if t.ok { GREEN } else { RED };
         f.render_widget(Clear, r);
         f.render_widget(
-            Paragraph::new(lines.into_iter().map(|l| Line::styled(l, Style::new().fg(TEXT))).collect::<Vec<_>>())
-                .block(Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(c)).padding(ratatui::widgets::Padding::horizontal(1))),
+            Paragraph::new(
+                lines
+                    .into_iter()
+                    .map(|l| Line::styled(l, Style::new().fg(TEXT)))
+                    .collect::<Vec<_>>(),
+            )
+            .block(
+                Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::new().fg(c))
+                    .padding(ratatui::widgets::Padding::horizontal(1)),
+            ),
             r,
         );
     }
@@ -1288,14 +1594,23 @@ fn tilde(p: &str) -> String {
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width.saturating_sub(2));
     let h = h.min(area.height.saturating_sub(2));
-    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
 }
 
 fn modal_block(title: &str) -> Block<'_> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
-        .title(Line::from(vec![Span::raw("┤"), Span::styled(format!(" {title} "), Style::new().fg(TEXT).bold()), Span::raw("├")]))
+        .title(Line::from(vec![
+            Span::raw("┤"),
+            Span::styled(format!(" {title} "), Style::new().fg(TEXT).bold()),
+            Span::raw("├"),
+        ]))
         .style(Style::new().bg(Color::Rgb(30, 30, 46)))
 }
 
@@ -1305,7 +1620,13 @@ fn menu_lines(items: &[Item], sel: usize, w: usize) -> Vec<Line<'static>> {
         .enumerate()
         .map(|(i, it)| {
             let on = i == sel;
-            let fg = if !it.enabled { MUTED } else if on { Color::White } else { TEXT };
+            let fg = if !it.enabled {
+                MUTED
+            } else if on {
+                Color::White
+            } else {
+                TEXT
+            };
             let label = format!(" {} {}", it.icon, it.label);
             let pad = w.saturating_sub(str_width(&label) + str_width(&it.hint) + 2);
             let mut st = Style::new().fg(fg);
@@ -1313,10 +1634,20 @@ fn menu_lines(items: &[Item], sel: usize, w: usize) -> Vec<Line<'static>> {
                 st = st.bg(BG_SEL).add_modifier(Modifier::BOLD);
             }
             Line::from(vec![
-                Span::styled(if on { "▌" } else { " " }, Style::new().fg(ACCENT).bg(if on { BG_SEL } else { Color::Reset })),
+                Span::styled(
+                    if on { "▌" } else { " " },
+                    Style::new().fg(ACCENT).bg(if on { BG_SEL } else { Color::Reset }),
+                ),
                 Span::styled(label, st),
                 Span::styled(" ".repeat(pad), st),
-                Span::styled(format!("{} ", it.hint), if on { Style::new().fg(MUTED).bg(BG_SEL) } else { Style::new().fg(MUTED) }),
+                Span::styled(
+                    format!("{} ", it.hint),
+                    if on {
+                        Style::new().fg(MUTED).bg(BG_SEL)
+                    } else {
+                        Style::new().fg(MUTED)
+                    },
+                ),
             ])
         })
         .collect()
@@ -1325,7 +1656,13 @@ fn menu_lines(items: &[Item], sel: usize, w: usize) -> Vec<Line<'static>> {
 fn draw_modal(f: &mut Frame, m: &Modal, area: Rect) {
     match m {
         Modal::Menu { title, items, sel } => {
-            let w = items.iter().map(|i| str_width(&i.label) + str_width(&i.hint) + 8).max().unwrap_or(20).max(str_width(title) + 8).max(36);
+            let w = items
+                .iter()
+                .map(|i| str_width(&i.label) + str_width(&i.hint) + 8)
+                .max()
+                .unwrap_or(20)
+                .max(str_width(title) + 8)
+                .max(36);
             let r = centered(area, w as u16 + 2, items.len() as u16 + 2);
             f.render_widget(Clear, r);
             let b = modal_block(title);
@@ -1333,7 +1670,12 @@ fn draw_modal(f: &mut Frame, m: &Modal, area: Rect) {
             f.render_widget(b, r);
             f.render_widget(Paragraph::new(menu_lines(items, *sel, inner.width as usize)), inner);
         }
-        Modal::Info { title, lines, actions, sel } => {
+        Modal::Info {
+            title,
+            lines,
+            actions,
+            sel,
+        } => {
             let w = lines.iter().map(|l| str_width(l)).max().unwrap_or(20).max(36) + 4;
             let h = lines.len() + actions.len() + 3;
             let r = centered(area, w as u16 + 2, h as u16 + 1);
@@ -1341,25 +1683,48 @@ fn draw_modal(f: &mut Frame, m: &Modal, area: Rect) {
             let b = modal_block(title);
             let inner = b.inner(r);
             f.render_widget(b, r);
-            let mut out: Vec<Line> = lines.iter().enumerate().map(|(i, l)| Line::styled(format!(" {l}"), Style::new().fg(if i == 0 { ACCENT } else { TEXT }))).collect();
+            let mut out: Vec<Line> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| Line::styled(format!(" {l}"), Style::new().fg(if i == 0 { ACCENT } else { TEXT })))
+                .collect();
             out.push(Line::default());
             out.extend(menu_lines(actions, *sel, inner.width as usize));
             f.render_widget(Paragraph::new(out), inner);
         }
-        Modal::Confirm { title, body, yes, sel, .. } => {
+        Modal::Confirm {
+            title, body, yes, sel, ..
+        } => {
             let w = body.iter().map(|l| str_width(l)).max().unwrap_or(20).max(40) + 6;
             let r = centered(area, w as u16, body.len() as u16 + 5);
             f.render_widget(Clear, r);
             let b = modal_block(title);
             let inner = b.inner(r);
             f.render_widget(b, r);
-            let mut out: Vec<Line> = body.iter().map(|l| Line::styled(format!(" {l}"), Style::new().fg(TEXT))).collect();
+            let mut out: Vec<Line> = body
+                .iter()
+                .map(|l| Line::styled(format!(" {l}"), Style::new().fg(TEXT)))
+                .collect();
             out.push(Line::default());
             let btn = |label: &str, on: bool, danger: bool| {
-                let st = if on { Style::new().fg(Color::Rgb(24, 24, 37)).bg(if danger { RED } else { ACCENT }).bold() } else { Style::new().fg(MUTED) };
+                let st = if on {
+                    Style::new()
+                        .fg(Color::Rgb(24, 24, 37))
+                        .bg(if danger { RED } else { ACCENT })
+                        .bold()
+                } else {
+                    Style::new().fg(MUTED)
+                };
                 Span::styled(format!("  {label}  "), st)
             };
-            out.push(Line::from(vec![btn("取消", *sel == 0, false), Span::raw("    "), btn(yes, *sel == 1, true)]).alignment(Alignment::Center));
+            out.push(
+                Line::from(vec![
+                    btn("取消", *sel == 0, false),
+                    Span::raw("    "),
+                    btn(yes, *sel == 1, true),
+                ])
+                .alignment(Alignment::Center),
+            );
             f.render_widget(Paragraph::new(out), inner);
         }
         Modal::Help => {
@@ -1390,7 +1755,12 @@ fn draw_modal(f: &mut Frame, m: &Modal, area: Rect) {
             f.render_widget(b, r);
             let out: Vec<Line> = rows
                 .into_iter()
-                .map(|(k, d)| Line::from(vec![Span::styled(format!(" {k:<6}"), Style::new().fg(ACCENT).bold()), Span::styled(d.to_string(), Style::new().fg(TEXT))]))
+                .map(|(k, d)| {
+                    Line::from(vec![
+                        Span::styled(format!(" {k:<6}"), Style::new().fg(ACCENT).bold()),
+                        Span::styled(d.to_string(), Style::new().fg(TEXT)),
+                    ])
+                })
                 .collect();
             f.render_widget(Paragraph::new(out), inner);
         }

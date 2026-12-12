@@ -1,0 +1,117 @@
+# teri user guide
+
+`teri` is a local session manager for Claude Code and Codex on **Linux** and **macOS**. The interface is in Simplified Chinese. You can do everything with the arrow keys, Enter and Esc.
+
+## Adding a project
+
+Type `teri` in a project directory. teri adds the directory to its list and opens on that project's sessions.
+
+- **Subdirectories:** running `teri` inside a listed directory does not add the subdirectory. It opens the listed project instead.
+- **Which project a session belongs to:** the deepest listed directory that contains the session's working directory (`cwd`). A session started in `~/projects/web-app/server` belongs to `web-app`.
+- **Opening without adding:** use `teri open`.
+- **Removing a project:** press Enter on it and choose 移出管理名单 (remove from list), or run `teri rm [dir]`. The project just stops being shown; session files and archives stay as they are.
+
+## Browsing
+
+The screen has four panels:
+
+1. **Projects:** name, session count and archive state. ● means everything is archived; ◐ means some sessions have new content.
+2. **Activity:** messages per day for the selected project.
+3. **Sessions:** newest first. `CL` is Claude Code, `CX` is Codex. The rightmost column is the archive state:
+   - ● archived
+   - ◐ new content not yet archived
+   - ○ never archived
+   - ◌ the original file is gone; only the archive is left
+4. **Preview:** model, branch, tool-call count and the last few turns of the selected session.
+
+Press → on a project to open its sessions, and → on a session to open the reader. ← goes back.
+
+Sessions without a single prompt are not listed.
+
+## Reading
+
+- ↑ ↓ scroll one line; PgUp / PgDn scroll a page; Home / End jump to the start or end.
+- ← → jump to the previous or next prompt. The bottom-right corner shows which turn you are on.
+- `t` or Tab shows or hides tool calls, tool output and reasoning summaries, and keeps your place.
+- Enter opens the session's action menu; Esc goes back to the list.
+
+## Resuming a session
+
+Press Enter on a session and choose 继续这个会话 (resume), or press `c`. teri pauses its UI and runs `claude --resume <id>` or `codex resume <id>` in the session's original working directory. When you leave Claude or Codex, teri comes back and refreshes the list.
+
+A session whose original file is gone (◌) has to be restored from the archive before you can resume it.
+
+## Compressing and handing off
+
+When a session has grown too long, or you want to continue in the other product:
+
+| Menu item | Result |
+| --- | --- |
+| Compress and continue in Codex / Claude | A new session in the other product, with the handoff pack as its first message |
+| Compress and start a new Claude / Codex session | Same product; the new session carries only the compressed context |
+| Pack only | Writes the file without starting a session. You can open it in your pager |
+
+A handoff pack holds the project directory, the Git state, the path of the original session file, the first two prompts, and as many recent turns as fit in about 100 KB. Tool output is dropped and secrets are masked. The new session first sums up the goal, progress and next step, then waits for you to confirm before it changes anything.
+
+Packs are saved in `~/.local/share/teri/packs/`. Each file name has the time, the client and the first eight characters of the session id.
+
+## Export
+
+Session menu → 导出… (export):
+
+- **Markdown, conversation only:** for reading and sharing.
+- **Markdown with tool calls and output:** tool output is folded into `<details>` blocks.
+- **Raw JSONL:** the original format with secrets masked line by line. You can still restore it natively.
+- **Handoff pack:** the same pack as above, for another model or a colleague.
+
+Exports go to `~/teri-exports/<project>/` (change it with `TERI_EXPORT_DIR`). When an export finishes, teri shows its path, its size and how many likely secrets it masked.
+
+## Copying and moving to another project
+
+For when a directory is renamed, a project is split, or you want to continue a conversation from a different directory:
+
+- **Copy to another project:** rewrites the paths that belong to the original project so they point at the target project, and gives the copy a new session id. The original stays as it is, and both can be resumed.
+- **Move to another project:** copies, then archives and deletes the original.
+
+Only whole path segments are rewritten, so `/a/p` never touches `/a/p2`. If the session's working directory is a subdirectory of the original project, it maps to the same subdirectory in the target project.
+
+## Archive, restore and delete
+
+- **Automatic archiving:** each time teri starts, a background thread archives the sessions with new content in listed projects. You can turn this off in the project menu.
+- **Manual archiving:** 立即归档 (archive now) in the session menu, or press `a`; or 归档全部会话 (archive all) in the project menu.
+- **Scheduled archiving:** put `teri archive --all --quiet` in cron.
+- **Restore:** for a session whose file is gone (◌), choose 从归档恢复 (restore). teri writes it back to its original path after checking its SHA-256, and never overwrites an existing file.
+- **Delete:** 删除 in the session menu, or press `d`. teri archives the session first and deletes it only after checking that the archive matches the file. It will not delete a session that is still being written. The confirm dialog selects Cancel by default.
+
+Archives live in `~/.local/share/teri/archive/{claude,codex}/`. Each session has a `.jsonl.gz` file and a matching `.json` file with its original path, byte count, SHA-256, archive time and stats. If an original file gets shorter or is rewritten, teri renames the older archive with a timestamp and keeps it.
+
+## New sessions
+
+Press Enter on a project and choose 新建 Claude 会话 or 新建 Codex 会话 to start that program in the project directory.
+
+## Search
+
+Press `/` in the session list and type. teri searches titles, session ids, client names (`claude` / `codex`) and model names. Separate words with spaces; all of them must match. Press Enter or ↓ to finish typing, or Esc to clear the search.
+
+## Command line
+
+```
+teri                    add the current directory and open the UI
+teri open               open the UI only
+teri add [dir]          add a directory to the list
+teri rm [dir]           remove a directory from the list
+teri ls                 projects, session counts, sessions to archive, last activity
+teri sessions [dir]     list sessions
+teri archive [--all]    archive sessions with new content (--quiet prints nothing)
+teri --version
+```
+
+## FAQ
+
+**The session list is empty.** Make sure the sessions' working directories are inside a listed directory. Check from the command line with `teri sessions <dir>`.
+
+**teri starts the wrong `claude`.** Set the program path with `TERI_CLAUDE_BIN` / `TERI_CODEX_BIN`.
+
+**My Claude Code or Codex data is not in the default place.** teri reads `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, the same as those tools.
+
+**I want teri's data somewhere else.** Set `TERI_HOME`.

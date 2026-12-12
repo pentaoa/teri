@@ -2,7 +2,12 @@
 name = "teri"
 version = "0.1.0"
 edition = "2021"
-description = "Local Claude Code / Codex session manager with a TUI"
+description = "A btop-style terminal manager for local Claude Code and Codex sessions: archive, export, compress and hand off."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/pentaoa/teri"
+keywords = ["tui", "claude-code", "codex", "ai", "terminal"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
