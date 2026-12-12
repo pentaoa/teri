@@ -1,0 +1,763 @@
+//! Managed projects, native session discovery (cached) and the local archive.
+use crate::parse::{self, Limits};
+use crate::util::*;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+// ---------------------------------------------------------------- clients
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Client {
+    Claude,
+    Codex,
+}
+
+impl Client {
+    pub fn key(self) -> &'static str {
+        match self {
+            Client::Claude => "claude",
+            Client::Codex => "codex",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Client::Claude => "Claude",
+            Client::Codex => "Codex",
+        }
+    }
+    pub fn other(self) -> Client {
+        match self {
+            Client::Claude => Client::Codex,
+            Client::Codex => Client::Claude,
+        }
+    }
+    pub fn bin(self) -> String {
+        let (var, def) = match self {
+            Client::Claude => ("TERI_CLAUDE_BIN", "claude"),
+            Client::Codex => ("TERI_CODEX_BIN", "codex"),
+        };
+        std::env::var(var).unwrap_or_else(|_| def.into())
+    }
+}
+
+pub fn claude_home() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude"))
+}
+pub fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"))
+}
+
+/// Claude stores sessions under projects/<cwd with every non-alphanumeric char replaced by '-'>.
+pub fn claude_dir_for(cwd: &str) -> PathBuf {
+    let enc: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    claude_home().join("projects").join(enc)
+}
+
+// ---------------------------------------------------------------- projects
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Project {
+    pub path: String,
+    pub name: String,
+    pub added: i64,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct Registry {
+    pub projects: Vec<Project>,
+    #[serde(default = "yes")]
+    pub auto_archive: bool,
+}
+fn yes() -> bool {
+    true
+}
+
+impl Registry {
+    fn path() -> PathBuf {
+        data_dir().join("projects.json")
+    }
+    pub fn load() -> R<Registry> {
+        Ok(read_json(&Self::path())?.unwrap_or(Registry { projects: vec![], auto_archive: true }))
+    }
+    pub fn save(&self) -> R<()> {
+        mkdir_private(&data_dir()).ctx("create data dir")?;
+        write_json(&Self::path(), self)
+    }
+    /// The registered project containing `dir` (deepest match).
+    pub fn find(&self, dir: &str) -> Option<usize> {
+        self.projects
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| within(dir, &p.path))
+            .max_by_key(|(_, p)| p.path.len())
+            .map(|(i, _)| i)
+    }
+    pub fn add(&mut self, dir: &str) -> (usize, bool) {
+        if let Some(i) = self.projects.iter().position(|p| p.path == dir) {
+            return (i, false);
+        }
+        let name = Path::new(dir).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.into());
+        self.projects.push(Project { path: dir.into(), name, added: now_ms() });
+        self.projects.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.path.cmp(&b.path)));
+        (self.projects.iter().position(|p| p.path == dir).unwrap_or(0), true)
+    }
+}
+
+pub fn within(path: &str, root: &str) -> bool {
+    if root == "/" {
+        return path.starts_with('/');
+    }
+    path == root || (path.starts_with(root) && path.as_bytes().get(root.len()) == Some(&b'/'))
+}
+
+pub fn canon(dir: &str) -> String {
+    let p = expand(dir);
+    let p = fs::canonicalize(&p).unwrap_or(p);
+    let s = p.to_string_lossy().into_owned();
+    if s.len() > 1 {
+        s.trim_end_matches('/').to_string()
+    } else {
+        s
+    }
+}
+
+// ---------------------------------------------------------------- sessions
+
+#[derive(Clone, Serialize, Deserialize, Default, Debug)]
+pub struct Meta {
+    pub id: String,
+    pub cwd: String,
+    pub title: String,
+    pub first_ts: i64,
+    pub last_ts: i64,
+    pub msgs: u32,
+    pub user_msgs: u32,
+    pub tools: u32,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// messages per local day (day number, count), for the activity graph
+    #[serde(default)]
+    pub days: Vec<(i64, u32)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arch {
+    /// never archived
+    None,
+    /// archive matches the live file
+    Current,
+    /// live file has grown or changed since the last archive
+    Stale,
+    /// only the archive is left; the native file is gone
+    Only,
+}
+
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub client: Client,
+    /// native file (None when only the archive is left)
+    pub path: Option<PathBuf>,
+    pub meta: Meta,
+    pub size: u64,
+    pub mtime: i64,
+    pub arch: Arch,
+    pub arch_size: u64,
+}
+
+impl Session {
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.client.key(), self.meta.id)
+    }
+    pub fn short_id(&self) -> &str {
+        let id = &self.meta.id;
+        &id[..id.len().min(8)]
+    }
+    pub fn title(&self) -> String {
+        if self.meta.title.trim().is_empty() {
+            "(无标题)".into()
+        } else {
+            one_line(&self.meta.title, 200)
+        }
+    }
+    /// Open the session's JSONL, from the native file or from the archive.
+    pub fn reader(&self) -> R<Box<dyn BufRead>> {
+        if let Some(p) = &self.path {
+            if let Ok(f) = fs::File::open(p) {
+                return Ok(Box::new(BufReader::with_capacity(1 << 16, f)));
+            }
+        }
+        let a = archive_file(self.client, &self.meta.id);
+        let f = fs::File::open(&a).ctx(format!("打开归档 {}", a.display()))?;
+        Ok(Box::new(BufReader::with_capacity(1 << 16, GzDecoder::new(f))))
+    }
+    /// Only the last `bytes` of the native file (fast preview); falls back to the whole archive.
+    pub fn tail_reader(&self, bytes: u64) -> R<Box<dyn BufRead>> {
+        if let Some(p) = &self.path {
+            if let Ok(mut f) = fs::File::open(p) {
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                if len > bytes {
+                    f.seek(SeekFrom::Start(len - bytes)).ctx("seek")?;
+                    let mut r = BufReader::with_capacity(1 << 16, f);
+                    let mut skip = Vec::new();
+                    r.read_until(b'\n', &mut skip).ctx("read")?;
+                    return Ok(Box::new(r));
+                }
+                return Ok(Box::new(BufReader::new(f)));
+            }
+        }
+        self.reader()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CacheEnt {
+    client: Client,
+    size: u64,
+    mtime: i64,
+    meta: Meta,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Cache {
+    v: u32,
+    files: HashMap<String, CacheEnt>,
+}
+const CACHE_V: u32 = 2;
+
+fn cache_path() -> PathBuf {
+    data_dir().join("index-cache.json")
+}
+
+fn mtime_ms(m: &fs::Metadata) -> i64 {
+    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn list_native() -> Vec<(Client, PathBuf)> {
+    let mut out = vec![];
+    if let Ok(rd) = fs::read_dir(claude_home().join("projects")) {
+        for d in rd.flatten() {
+            if let Ok(rd2) = fs::read_dir(d.path()) {
+                for f in rd2.flatten() {
+                    let p = f.path();
+                    if p.extension().is_some_and(|e| e == "jsonl") && f.file_type().is_ok_and(|t| t.is_file()) {
+                        out.push((Client::Claude, p));
+                    }
+                }
+            }
+        }
+    }
+    fn walk(dir: &Path, out: &mut Vec<(Client, PathBuf)>, depth: u32) {
+        if depth > 4 {
+            return;
+        }
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => walk(&p, out, depth + 1),
+                    Ok(t) if t.is_file() => {
+                        let n = e.file_name();
+                        let n = n.to_string_lossy();
+                        if n.starts_with("rollout-") && n.ends_with(".jsonl") {
+                            out.push((Client::Codex, p));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    walk(&codex_home().join("sessions"), &mut out, 0);
+    out
+}
+
+fn codex_titles() -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    if let Ok(f) = fs::File::open(codex_home().join("session_index.jsonl")) {
+        for l in BufReader::new(f).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                if let (Some(id), Some(n)) = (v["id"].as_str(), v["thread_name"].as_str()) {
+                    m.insert(id.to_string(), n.to_string());
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Scan every native session on this machine (metadata cached by size + mtime) and
+/// merge in sessions that only survive in the archive.
+pub fn scan() -> Vec<Session> {
+    let mut cache: Cache = read_json(&cache_path()).ok().flatten().unwrap_or_default();
+    if cache.v != CACHE_V {
+        cache = Cache { v: CACHE_V, files: HashMap::new() };
+    }
+    let files = list_native();
+    let mut todo: Vec<(usize, Client, PathBuf, u64, i64)> = vec![];
+    let mut out: Vec<Option<Session>> = vec![None; files.len()];
+    for (i, (c, p)) in files.iter().enumerate() {
+        let Ok(md) = fs::metadata(p) else { continue };
+        let (size, mt) = (md.len(), mtime_ms(&md));
+        let k = p.to_string_lossy().into_owned();
+        match cache.files.get(&k) {
+            Some(e) if e.size == size && e.mtime == mt && e.client == *c => {
+                out[i] = Some(Session { client: *c, path: Some(p.clone()), meta: e.meta.clone(), size, mtime: mt, arch: Arch::None, arch_size: 0 })
+            }
+            _ => todo.push((i, *c, p.clone(), size, mt)),
+        }
+    }
+    if !todo.is_empty() {
+        let titles = codex_titles();
+        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(8);
+        // biggest first so the slowest file does not land last
+        todo.sort_by(|a, b| b.3.cmp(&a.3));
+        let mut buckets: Vec<Vec<(usize, Client, PathBuf, u64, i64)>> = (0..n).map(|_| vec![]).collect();
+        for (j, t) in todo.into_iter().enumerate() {
+            buckets[j % n].push(t);
+        }
+        let results: Vec<(usize, Session)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = buckets
+                .into_iter()
+                .map(|b| {
+                    let titles = &titles;
+                    sc.spawn(move || {
+                        b.into_iter()
+                            .filter_map(|(i, c, p, size, mt)| {
+                                let meta = read_meta(c, &p, titles).ok()?;
+                                Some((i, Session { client: c, path: Some(p), meta, size, mtime: mt, arch: Arch::None, arch_size: 0 }))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        });
+        for (i, s) in results {
+            out[i] = Some(s);
+        }
+    }
+    let mut sessions: Vec<Session> = out.into_iter().flatten().collect();
+    // refresh the cache with exactly what exists now
+    let mut nc = Cache { v: CACHE_V, files: HashMap::new() };
+    for s in &sessions {
+        if let Some(p) = &s.path {
+            nc.files.insert(p.to_string_lossy().into_owned(), CacheEnt { client: s.client, size: s.size, mtime: s.mtime, meta: s.meta.clone() });
+        }
+    }
+    let _ = mkdir_private(&data_dir());
+    let _ = write_json(&cache_path(), &nc);
+
+    // archive state
+    let arch = archive_index();
+    let mut seen = std::collections::HashSet::new();
+    for s in sessions.iter_mut() {
+        let k = (s.client, s.meta.id.clone());
+        if let Some(a) = arch.get(&k) {
+            s.arch_size = a.gz_size;
+            s.arch = if a.size == s.size && a.mtime == s.mtime { Arch::Current } else { Arch::Stale };
+        }
+        seen.insert(k);
+    }
+    for (k, a) in arch {
+        if !seen.contains(&k) {
+            sessions.push(Session { client: a.client, path: None, meta: a.meta, size: a.size, mtime: a.mtime, arch: Arch::Only, arch_size: a.gz_size });
+        }
+    }
+    sessions.sort_by(|a, b| b.meta.last_ts.cmp(&a.meta.last_ts));
+    sessions
+}
+
+/// Cheap peek at `"payload":{"type":"X"` without parsing the line.
+fn payload_type(l: &str) -> &str {
+    if let Some(i) = l.find("\"payload\":{\"type\":\"") {
+        let r = &l[i + 19..];
+        if let Some(j) = r.find('"') {
+            return &r[..j];
+        }
+    }
+    ""
+}
+
+fn top_type(l: &str) -> &str {
+    // Claude puts "type" late; search the first occurrence of "type":" at nesting depth 1.
+    let b = l.as_bytes();
+    let (mut depth, mut i, mut in_str) = (0i32, 0usize, false);
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_str = false;
+            }
+        } else {
+            match c {
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth -= 1,
+                b'"' => {
+                    if depth == 1 && l[i..].starts_with("\"type\":\"") {
+                        let r = &l[i + 8..];
+                        return r.find('"').map(|j| &r[..j]).unwrap_or("");
+                    }
+                    in_str = true;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    ""
+}
+
+fn line_ts(l: &str) -> Option<i64> {
+    let i = l.find("\"timestamp\":\"")?;
+    let r = &l[i + 13..];
+    parse_ts(&r[..r.find('"')?])
+}
+
+const META_LIM: Limits = Limits { msg: 4_000, tool: 200, args: 200 };
+
+pub fn read_meta(c: Client, p: &Path, titles: &HashMap<String, String>) -> R<Meta> {
+    let f = fs::File::open(p).ctx("open")?;
+    let r = BufReader::with_capacity(1 << 16, f);
+    read_meta_from(c, p, r, titles)
+}
+
+fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<String, String>) -> R<Meta> {
+    let mut m = Meta::default();
+    let mut first_user = String::new();
+    let mut ai_title = String::new();
+    let mut custom_title = String::new();
+    let mut days: HashMap<i64, u32> = HashMap::new();
+    let mut buf = Vec::with_capacity(1 << 16);
+    let bump_ts = |m: &mut Meta, ts: i64| {
+        if m.first_ts == 0 || ts < m.first_ts {
+            m.first_ts = ts;
+        }
+        if ts > m.last_ts {
+            m.last_ts = ts;
+        }
+    };
+    loop {
+        buf.clear();
+        let n = r.read_until(b'\n', &mut buf).ctx("read")?;
+        if n == 0 {
+            break;
+        }
+        let Ok(l) = std::str::from_utf8(&buf) else { continue };
+        let l = l.trim_end();
+        if l.is_empty() {
+            continue;
+        }
+        match c {
+            Client::Claude => {
+                let t = top_type(l);
+                match t {
+                    "user" | "assistant" => {
+                        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+                        let pp = parse::claude(&v, META_LIM);
+                        if let Some(ts) = pp.ts {
+                            bump_ts(&mut m, ts);
+                        }
+                        if m.cwd.is_empty() {
+                            if let Some(cwd) = &pp.cwd {
+                                m.cwd = cwd.clone();
+                            }
+                        }
+                        if pp.branch.as_deref().is_some_and(|b| !b.is_empty()) {
+                            m.branch = pp.branch.clone();
+                        }
+                        if t == "assistant" {
+                            if let Some(md) = v["message"]["model"].as_str() {
+                                if !md.starts_with('<') {
+                                    m.model = Some(md.to_string());
+                                }
+                            }
+                        }
+                        match pp.kind.as_str() {
+                            "message" => {
+                                m.msgs += 1;
+                                if let Some(ts) = pp.ts {
+                                    *days.entry(local_day(ts)).or_default() += 1;
+                                }
+                                if pp.role == "user" {
+                                    m.user_msgs += 1;
+                                    if first_user.is_empty() {
+                                        first_user = pp.text.clone();
+                                    }
+                                }
+                            }
+                            "tool_call" => m.tools += 1,
+                            _ => {}
+                        }
+                    }
+                    "ai-title" | "custom-title" | "summary" => {
+                        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+                        if let Some(x) = v["customTitle"].as_str() {
+                            custom_title = x.into();
+                        } else if let Some(x) = v["aiTitle"].as_str() {
+                            ai_title = x.into();
+                        } else if let Some(x) = v["summary"].as_str() {
+                            if ai_title.is_empty() {
+                                ai_title = x.into();
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(ts) = line_ts(l) {
+                            bump_ts(&mut m, ts);
+                        }
+                    }
+                }
+            }
+            Client::Codex => {
+                let pt = payload_type(l);
+                let t = if l.contains("\"type\":\"session_meta\"") && m.id.is_empty() {
+                    "session_meta"
+                } else if l.contains("\"type\":\"turn_context\"") {
+                    "turn_context"
+                } else {
+                    ""
+                };
+                if !t.is_empty() {
+                    let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+                    let pl = &v["payload"];
+                    if t == "session_meta" {
+                        m.id = pl["id"].as_str().unwrap_or("").into();
+                        m.cwd = pl["cwd"].as_str().unwrap_or("").into();
+                        m.branch = pl["git"]["branch"].as_str().map(|s| s.to_string());
+                    } else if let Some(md) = pl["model"].as_str() {
+                        m.model = Some(md.into());
+                    }
+                    if let Some(ts) = line_ts(l) {
+                        bump_ts(&mut m, ts);
+                    }
+                    continue;
+                }
+                match pt {
+                    "message" => {
+                        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+                        let pp = parse::codex(&v, META_LIM);
+                        if let Some(ts) = pp.ts {
+                            bump_ts(&mut m, ts);
+                        }
+                        if pp.kind == "message" {
+                            m.msgs += 1;
+                            if let Some(ts) = pp.ts {
+                                *days.entry(local_day(ts)).or_default() += 1;
+                            }
+                            if pp.role == "user" {
+                                m.user_msgs += 1;
+                                if first_user.is_empty() {
+                                    first_user = pp.text.clone();
+                                }
+                            }
+                        }
+                    }
+                    x if x.ends_with("_call") => {
+                        m.tools += 1;
+                        if let Some(ts) = line_ts(l) {
+                            bump_ts(&mut m, ts);
+                        }
+                    }
+                    _ => {
+                        if let Some(ts) = line_ts(l) {
+                            bump_ts(&mut m, ts);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if m.id.is_empty() {
+        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        m.id = if c == Client::Codex && stem.len() >= 36 { stem[stem.len() - 36..].to_string() } else { stem };
+    }
+    m.title = if !custom_title.is_empty() {
+        custom_title
+    } else if let Some(t) = titles.get(&m.id) {
+        t.clone()
+    } else if !ai_title.is_empty() {
+        ai_title
+    } else {
+        one_line(&first_user, 120)
+    };
+    let mut d: Vec<(i64, u32)> = days.into_iter().collect();
+    d.sort();
+    m.days = d;
+    Ok(m)
+}
+
+// ---------------------------------------------------------------- archive
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct ArchMeta {
+    pub client: Client,
+    pub src: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub sha256: String,
+    pub gz_size: u64,
+    pub archived_at: i64,
+    pub meta: Meta,
+}
+
+pub fn archive_root() -> PathBuf {
+    data_dir().join("archive")
+}
+pub fn archive_file(c: Client, id: &str) -> PathBuf {
+    archive_root().join(c.key()).join(format!("{id}.jsonl.gz"))
+}
+fn archive_meta_file(c: Client, id: &str) -> PathBuf {
+    archive_root().join(c.key()).join(format!("{id}.json"))
+}
+
+pub fn archive_index() -> HashMap<(Client, String), ArchMeta> {
+    let mut m = HashMap::new();
+    for c in [Client::Claude, Client::Codex] {
+        if let Ok(rd) = fs::read_dir(archive_root().join(c.key())) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "json") {
+                    if let Ok(Some(a)) = read_json::<ArchMeta>(&p) {
+                        m.insert((c, a.meta.id.clone()), a);
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
+pub fn archive_bytes() -> u64 {
+    fn du(p: &Path) -> u64 {
+        let mut t = 0;
+        if let Ok(rd) = fs::read_dir(p) {
+            for e in rd.flatten() {
+                match e.file_type() {
+                    Ok(ft) if ft.is_dir() => t += du(&e.path()),
+                    Ok(_) => t += e.metadata().map(|m| m.len()).unwrap_or(0),
+                    _ => {}
+                }
+            }
+        }
+        t
+    }
+    du(&archive_root())
+}
+
+/// Copy the native file into the archive (gzip, fsync, atomic rename).
+/// Returns Ok(false) when the archive is already current.
+pub fn archive(s: &Session) -> R<bool> {
+    let Some(src) = &s.path else { return Ok(false) };
+    if s.arch == Arch::Current {
+        return Ok(false);
+    }
+    let dir = archive_root().join(s.client.key());
+    mkdir_private(&dir).ctx("create archive dir")?;
+    let mut f = fs::File::open(src).ctx(format!("open {}", src.display()))?;
+    let md = f.metadata().ctx("stat")?;
+    let (size, mtime) = (md.len(), mtime_ms(&md));
+    // Snapshot exactly `size` bytes; a writer may still be appending.
+    let mut data = Vec::with_capacity(size as usize);
+    (&mut f).take(size).read_to_end(&mut data).ctx("read")?;
+    let tmp = dir.join(format!(".{}.tmp{}", s.meta.id, std::process::id()));
+    let gz_size = {
+        let out = fs::File::create(&tmp).ctx("create temp")?;
+        let mut enc = GzEncoder::new(io::BufWriter::new(out), flate2::Compression::new(6));
+        enc.write_all(&data).ctx("compress")?;
+        let w = enc.finish().ctx("compress")?;
+        let file = w.into_inner().map_err(|e| e.to_string())?;
+        file.sync_all().ctx("fsync")?;
+        file.metadata().map(|m| m.len()).unwrap_or(0)
+    };
+    let dst = archive_file(s.client, &s.meta.id);
+    // A shrunken or rewritten source must not silently replace a longer archive.
+    if let Ok(Some(old)) = read_json::<ArchMeta>(&archive_meta_file(s.client, &s.meta.id)) {
+        if size < old.size {
+            let keep = dir.join(format!("{}.{}.jsonl.gz", s.meta.id, compact_stamp(old.archived_at)));
+            let _ = fs::rename(&dst, keep);
+        }
+    }
+    fs::rename(&tmp, &dst).ctx("rename")?;
+    let mut meta = s.meta.clone();
+    if data.len() as u64 != s.size {
+        // re-derive stats for the exact bytes archived
+        if let Ok(m) = read_meta_from(s.client, src, &data[..], &HashMap::new()) {
+            let title = meta.title.clone();
+            meta = m;
+            meta.title = title;
+        }
+    }
+    let a = ArchMeta {
+        client: s.client,
+        src: src.to_string_lossy().into_owned(),
+        size,
+        mtime,
+        sha256: hex(&Sha256::digest(&data)),
+        gz_size,
+        archived_at: now_ms(),
+        meta,
+    };
+    write_json(&archive_meta_file(s.client, &s.meta.id), &a)?;
+    if let Ok(d) = fs::File::open(&dir) {
+        let _ = d.sync_all();
+    }
+    Ok(true)
+}
+
+/// Put an archived session back where its client will find it.
+pub fn restore(s: &Session) -> R<PathBuf> {
+    let a: ArchMeta = read_json(&archive_meta_file(s.client, &s.meta.id))?.ok_or("没有找到归档记录")?;
+    let dst = PathBuf::from(&a.src);
+    if dst.exists() {
+        return Err(format!("{} 已存在，未覆盖", dst.display()));
+    }
+    let f = fs::File::open(archive_file(s.client, &s.meta.id)).ctx("打开归档")?;
+    let mut data = Vec::new();
+    GzDecoder::new(f).read_to_end(&mut data).ctx("解压")?;
+    if hex(&Sha256::digest(&data)) != a.sha256 {
+        return Err("归档校验失败（SHA-256 不一致）".into());
+    }
+    atomic_write(&dst, &data).ctx(format!("写入 {}", dst.display()))?;
+    Ok(dst)
+}
+
+pub fn read_all(s: &Session) -> R<Vec<u8>> {
+    let mut r = s.reader()?;
+    let mut v = Vec::new();
+    r.read_to_end(&mut v).ctx("read")?;
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn top_level_type() {
+        assert_eq!(top_type(r#"{"parentUuid":null,"message":{"type":"x"},"type":"user","uuid":"1"}"#), "user");
+        assert_eq!(top_type(r#"{"a":"\"type\":\"no\"","type":"ai-title"}"#), "ai-title");
+    }
+    #[test]
+    fn within_paths() {
+        assert!(within("/a/b", "/a"));
+        assert!(within("/a", "/a"));
+        assert!(!within("/ab", "/a"));
+    }
+    #[test]
+    fn claude_dir() {
+        assert!(claude_dir_for("/home/u/projects/my_app.v2").ends_with("-home-u-projects-my-app-v2"));
+    }
+}

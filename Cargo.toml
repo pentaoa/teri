@@ -1,0 +1,21 @@
+[package]
+name = "teri"
+version = "0.1.0"
+edition = "2021"
+description = "Local Claude Code / Codex session manager with a TUI"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+ratatui = "0.30"
+crossterm = "0.29"
+flate2 = "1"
+sha2 = "0.10"
+regex = "1"
+libc = "0.2"
+unicode-width = "0.2"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 4
