@@ -5,11 +5,11 @@
 </p>
 
 <p align="center">
-  <strong>A local session keeper for Claude Code and Codex</strong>
+  <strong>A local session keeper for Claude Code, Codex and OpenCode</strong>
 </p>
 
 <p align="center">
-  <code>teri</code> groups the native Claude Code and Codex sessions on your machine by project and shows them in a btop-style terminal UI. Browse with the arrow keys, and press Enter to resume, compress, hand off or export a session. Sessions whose files are gone stay recoverable from the archive.
+  <code>teri</code> groups the native Claude Code, Codex and OpenCode sessions on your machine by project and shows them in a btop-style terminal UI. Browse with the arrow keys, and press Enter to resume, compress, hand off or export a session. Sessions whose files are gone stay recoverable from the archive.
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
   &nbsp;
   <img src="https://img.shields.io/badge/TUI-Ratatui-FFA4A4?style=flat-square&amp;labelColor=20252B" alt="Ratatui TUI">
   &nbsp;
-  <img src="https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex-BADFDB?style=flat-square&amp;labelColor=20252B" alt="Claude Code / Codex">
+  <img src="https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20OpenCode-BADFDB?style=flat-square&amp;labelColor=20252B" alt="Claude Code / Codex / OpenCode">
   &nbsp;
   <img src="https://img.shields.io/badge/License-MIT-20252B?style=flat-square" alt="MIT License">
 </p>
@@ -46,11 +46,11 @@
 ---
 
 > [!IMPORTANT]
-> **Your data stays on this machine.** teri makes no network calls and runs no background process. It only reads the session files that Claude Code and Codex write themselves. It writes to their directories only when you choose copy, move, restore or delete from a menu, and it always makes a full archive copy before it deletes anything.
+> **Your data stays on this machine.** teri makes no network calls and runs no background process. It only reads the session data that Claude Code, Codex and OpenCode write themselves (OpenCode's SQLite database is opened read-only). It writes to their directories only when you choose copy, move, restore or delete from a menu, and it always makes a full archive copy before it deletes anything.
 
 ## Quick start
 
-**You need:** Linux (x86_64 / arm64) or macOS, stable Rust, and at least one of [Claude Code](https://docs.anthropic.com/en/docs/claude-code) or the [Codex CLI](https://github.com/openai/codex). For day-to-day use, see the [user guide](docs/usage.en.md).
+**You need:** Linux (x86_64 / arm64) or macOS, stable Rust, and at least one of [Claude Code](https://docs.anthropic.com/en/docs/claude-code), the [Codex CLI](https://github.com/openai/codex) or [OpenCode](https://opencode.ai). For day-to-day use, see the [user guide](docs/usage.en.md).
 
 ```bash
 git clone https://github.com/pentaoa/teri.git
@@ -65,7 +65,7 @@ On the first run, a background thread scans every session on the machine and arc
 Run `teri --version` to see the installed version.
 
 > [!NOTE]
-> When you resume a session or start a new one, teri hands the terminal over to `claude` or `codex`. When that program exits, teri comes back to the same view and rescans. Press <kbd>q</kbd>, or <kbd>Esc</kbd> at the top level, to quit. Nothing keeps running afterwards.
+> When you resume a session or start a new one, teri hands the terminal over to `claude`, `codex` or `opencode`. When that program exits, teri comes back to the same view and rescans. Press <kbd>q</kbd>, or <kbd>Esc</kbd> at the top level, to quit. Nothing keeps running afterwards.
 
 ## What it shows
 
@@ -73,7 +73,7 @@ Run `teri --version` to see the installed version.
 | --- | --- |
 | **Projects** | Listed directories, how many sessions each has, and archive state (● all archived / ◐ has new content) |
 | **Activity** | A btop-style bar chart of messages per day for the selected project. Its width follows the window |
-| **Sessions** | `CL` / `CX` badge, title, message count, last update, file size and archive state. Claude titles come from the custom title, then the AI title, then the first prompt; Codex titles come from the thread name |
+| **Sessions** | `CL` / `CX` / `OC` badge, title, message count, last update, size and archive state. Claude titles come from the custom title, then the AI title, then the first prompt; Codex titles come from the thread name |
 | **Preview** | Model, branch, tool-call count and the last few turns. teri reads only the end of the file, so even huge sessions show up at once |
 | **Reader** | The whole conversation. Jump turn by turn and show or hide tool calls and their output. English wraps at word boundaries, Chinese per character |
 | **Action menu** | Opens with Enter: resume, hand off to the other product, restart compressed, export, copy or move to another project, archive, restore, delete |
@@ -87,14 +87,14 @@ Run `teri --version` to see the installed version.
 
 | Action | What it does |
 | --- | --- |
-| **Resume this session** | Native resume with `claude --resume <id>` or `codex resume <id>`, started in the session's original working directory |
-| **Compress and continue in the other product** | Builds a handoff pack and opens a new Codex (or Claude) session with the pack as its first message |
+| **Resume this session** | Native resume with `claude --resume <id>`, `codex resume <id>` or `opencode --session <id>`, started in the session's original working directory |
+| **Compress and continue in the other product** | Builds a handoff pack and opens a new session in another product (one entry per product) with the pack as its first message |
 | **Compress and start a new session in the same product** | For when the context has grown too long: the new session carries only the compressed context |
 | **Pack only** | Writes the pack to `~/.local/share/teri/packs/`. You can open it right away in your pager |
-| **Export** | Markdown (conversation only), Markdown (with tool calls and output), raw JSONL, or the handoff pack. Secrets are masked first |
-| **Copy / move to another project** | Rewrites the project paths inside the session and gives it a new session id, so you can resume it natively from the target directory. Move is copy, then archive and delete the original |
-| **Archive now / restore from archive** | gzip archive with a SHA-256 record. Restore checks the hash and never overwrites a file that is already there |
-| **Delete** | Archives first and deletes only after checking the archive matches the file. You can still restore it later |
+| **Export** | Markdown (conversation only), Markdown (with tool calls and output), raw JSONL (for OpenCode, JSON that `opencode session import` accepts), or the handoff pack. Secrets are masked first |
+| **Copy / move to another project** | Rewrites the project paths inside the session and gives it a new session id, so you can resume it natively from the target directory. Move is copy, then archive and delete the original. Not available for OpenCode sessions yet |
+| **Archive now / restore from archive** | gzip archive with a SHA-256 record. Restore checks the hash and never overwrites a file that is already there. OpenCode sessions are restored with `opencode session import` |
+| **Delete** | Archives first and deletes only after checking the archive matches the file (OpenCode uses `opencode session delete`). You can still restore it later |
 
 </details>
 
@@ -123,7 +123,7 @@ The arrow keys, <kbd>Enter</kbd> and <kbd>Esc</kbd> are enough for everything. L
 | Projects | → or l | Open the project's sessions |
 | Sessions | → or l | Open the reader |
 | Sessions / reader | ← or h | Go back one level |
-| Projects | Enter | Project menu: sessions, new Claude / Codex session, archive all, auto-archive on or off, remove from list |
+| Projects | Enter | Project menu: sessions, new Claude / Codex / OpenCode session, archive all, auto-archive on or off, remove from list |
 | Sessions | Enter | Session action menu |
 | Menu | ↑ ↓ / Enter or → / Esc or ← | Choose / run or open a submenu / go back. Keys 1–9 jump to that item |
 | Confirm dialog | ← → / Enter / Esc | Switch between Cancel and the action / run it / cancel. Cancel is selected by default |
@@ -176,7 +176,7 @@ teri sessions ~/projects/web-app
 | --- | --- |
 | `~/.local/share/teri/projects.json` | The project list and the auto-archive switch (follows `XDG_DATA_HOME`) |
 | `~/.local/share/teri/index-cache.json` | Session metadata cache, invalidated by file size and modification time. Safe to delete |
-| `~/.local/share/teri/archive/` | `{claude,codex}/<session-id>.jsonl.gz` with a matching `.json` (original path, byte count, SHA-256, stats) |
+| `~/.local/share/teri/archive/` | `{claude,codex,opencode}/<session-id>.jsonl.gz` with a matching `.json` (original path, byte count, SHA-256, stats) |
 | `~/.local/share/teri/packs/` | Handoff packs |
 | `~/teri-exports/<project>/` | Exports |
 
@@ -184,23 +184,25 @@ teri sessions ~/projects/web-app
 | --- | --- |
 | `TERI_HOME` | Use a different data directory |
 | `TERI_EXPORT_DIR` | Use a different export directory |
-| `TERI_CLAUDE_BIN` / `TERI_CODEX_BIN` | The `claude` / `codex` program to launch |
+| `TERI_CLAUDE_BIN` / `TERI_CODEX_BIN` / `TERI_OPENCODE_BIN` | The `claude` / `codex` / `opencode` program to launch |
+| `TERI_OPENCODE_DB` | The OpenCode database; defaults to `$XDG_DATA_HOME/opencode/opencode.db` |
 | `CLAUDE_CONFIG_DIR` / `CODEX_HOME` | Same meaning as in Claude Code and Codex; teri reads sessions from there |
 
 If an original file gets shorter or is rewritten, teri renames the older archive and keeps it. If an original file disappears, its session is still listed, marked ◌, and you can read, export or restore it.
 
 ## How it works
 
-teri has no daemon and no async runtime. At startup, a background thread lists `~/.claude/projects/*/*.jsonl` and `~/.codex/sessions/**/rollout-*.jsonl`. Files missing from the cache, or whose size or modification time changed, are read line by line. teri first checks the line's `type` field, so it parses only message and tool-call lines and skips large items such as encrypted reasoning. Several files are processed in parallel. The results go into the cache and are merged with the archive index. Ratatui draws the UI, and the preview reads only the last 256 KB of a file.
+teri has no daemon and no async runtime. At startup, a background thread lists `~/.claude/projects/*/*.jsonl` and `~/.codex/sessions/**/rollout-*.jsonl`. Files missing from the cache, or whose size or modification time changed, are read line by line. teri first checks the line's `type` field, so it parses only message and tool-call lines and skips large items such as encrypted reasoning. Several files are processed in parallel. The results go into the cache and are merged with the archive index. OpenCode keeps sessions in SQLite: teri opens the database read-only and gets the stats with aggregate queries. To archive a session it exports it as JSONL whose content matches `opencode session export`, and restoring hands it to `opencode session import`. Ratatui draws the UI, and the preview reads only the last 256 KB of a file.
 
 ```mermaid
 flowchart LR
     A[Claude Code<br/>~/.claude/projects] --> C[Parallel scan<br/>size + mtime cache]
     B[Codex<br/>~/.codex/sessions] --> C
+    O[OpenCode<br/>opencode.db read-only] --> C
     C --> D[Group by cwd into projects]
     E[Archive index<br/>archive/*.json] --> D
     D --> F[Ratatui UI]
-    F -->|resume / new session| G[claude / codex]
+    F -->|resume / new session| G[claude / codex / opencode]
     F -->|compress| H[Handoff pack]
     F -->|archive / restore| E
 ```
@@ -215,7 +217,8 @@ src/main.rs                    Command-line entry and subcommands
 src/tui.rs                     UI: panels, menus, reader, background jobs
 src/model.rs                   Project list, session scan and cache, archive and restore
 src/ops.rs                     Reading, export, handoff packs, copy and move, delete, launch commands
-src/parse.rs                   Claude / Codex native records → role, kind, text
+src/opencode.rs                OpenCode: read-only SQLite, JSONL export, import / delete
+src/parse.rs                   Claude / Codex / OpenCode native records → role, kind, text
 src/util.rs                    Time, atomic writes, secret masking, UUIDs
 ```
 

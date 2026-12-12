@@ -2,6 +2,26 @@
 
 All notable changes to teri. 中文在前，English follows each section.
 
+## v0.2.0
+
+### 中文
+
+- 支持 OpenCode：只读打开 `opencode.db`，按项目列出顶层会话，标签 `OC`。
+- OpenCode 会话可以查看全文、导出、生成交接包、归档；归档内容与 `opencode session export` 一致。
+- 恢复走 `opencode session import`，删除走 `opencode session delete`（删除前先归档）；继续会话用 `opencode --session <id>`。
+- 「压缩后转到…继续」现在为每个其他产品各列一项；项目菜单可以新建 OpenCode 会话。
+- 暂不支持复制或移动 OpenCode 会话到其他项目。
+- 新环境变量：`TERI_OPENCODE_BIN`、`TERI_OPENCODE_DB`。
+
+### English
+
+- OpenCode support: `opencode.db` is opened read-only and top-level sessions are listed by project with an `OC` badge.
+- OpenCode sessions can be read, exported, packed and archived. The archive matches `opencode session export`.
+- Restore uses `opencode session import` and delete uses `opencode session delete` (after archiving). Resume runs `opencode --session <id>`.
+- "Compress and continue in…" now lists every other product, and the project menu can start a new OpenCode session.
+- Copying or moving OpenCode sessions to another project is not supported yet.
+- New environment variables: `TERI_OPENCODE_BIN`, `TERI_OPENCODE_DB`.
+
 ## v0.1.0
 
 ### 中文

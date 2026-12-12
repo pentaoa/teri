@@ -33,11 +33,13 @@ const YELLOW: Color = Color::Rgb(238, 212, 159);
 const RED: Color = Color::Rgb(237, 135, 150);
 const MAGENTA: Color = Color::Rgb(198, 160, 246);
 const USER: Color = Color::Rgb(138, 173, 244);
+const OPENCODE: Color = Color::Rgb(183, 189, 248);
 
 fn client_color(c: Client) -> Color {
     match c {
         Client::Claude => CLAUDE,
         Client::Codex => CODEX,
+        Client::OpenCode => OPENCODE,
     }
 }
 
@@ -45,6 +47,7 @@ fn badge(c: Client) -> Span<'static> {
     let t = match c {
         Client::Claude => " CL ",
         Client::Codex => " CX ",
+        Client::OpenCode => " OC ",
     };
     Span::styled(
         t,
@@ -556,8 +559,14 @@ impl App {
     fn session_menu(&mut self) {
         let Some(s) = self.cur_session().cloned() else { return };
         let only = s.arch == Arch::Only;
-        let other = s.client.other();
         let others = self.reg.projects.len() > 1;
+        let copy_hint = |h: &'static str| {
+            if s.client.can_copy() {
+                h
+            } else {
+                "OpenCode 暂不支持"
+            }
+        };
         let mut items = vec![
             Item {
                 enabled: !only,
@@ -573,12 +582,19 @@ impl App {
                 )
             },
             item("≡", "查看全文", "→", Act::View),
-            item(
+        ];
+        // one handoff entry per other product, the default target first
+        let mut targets: Vec<Client> = CLIENTS.into_iter().filter(|c| *c != s.client).collect();
+        targets.sort_by_key(|c| *c != s.client.other());
+        for c in targets {
+            items.push(item(
                 "⇄",
-                format!("压缩后转到 {} 继续", other.label()),
+                format!("压缩后转到 {} 继续", c.label()),
                 "跨产品交接",
-                Act::Continue(other),
-            ),
+                Act::Continue(c),
+            ));
+        }
+        items.extend([
             item(
                 "↻",
                 format!("压缩后开新的 {} 会话", s.client.label()),
@@ -588,14 +604,14 @@ impl App {
             item("✎", "只生成压缩包", "不启动会话", Act::PackOnly),
             item("⇩", "导出…", "Markdown / JSONL", Act::ExportMenu),
             Item {
-                enabled: others,
-                ..item("⧉", "复制到其他项目…", "保留原会话", Act::CopyMenu)
+                enabled: others && s.client.can_copy(),
+                ..item("⧉", "复制到其他项目…", copy_hint("保留原会话"), Act::CopyMenu)
             },
             Item {
-                enabled: others,
-                ..item("➜", "移动到其他项目…", "原会话归档后删除", Act::MoveMenu)
+                enabled: others && s.client.can_copy(),
+                ..item("➜", "移动到其他项目…", copy_hint("原会话归档后删除"), Act::MoveMenu)
             },
-        ];
+        ]);
         if only {
             items.push(item("↺", "从归档恢复", "写回原位置", Act::Restore));
         } else {
@@ -621,6 +637,12 @@ impl App {
             item("≡", "查看会话", "→", Act::ProjSessions),
             item("+", "新建 Claude 会话", "在项目目录启动", Act::ProjNew(Client::Claude)),
             item("+", "新建 Codex 会话", "在项目目录启动", Act::ProjNew(Client::Codex)),
+            item(
+                "+",
+                "新建 OpenCode 会话",
+                "在项目目录启动",
+                Act::ProjNew(Client::OpenCode),
+            ),
             item("▣", "归档全部会话", "只处理有新内容的", Act::ProjArchiveAll),
             item(
                 "⚙",
@@ -734,9 +756,10 @@ impl App {
                 }
             }
             Act::ExportMenu => {
+                let c = sess.as_ref().map(|s| s.client).unwrap_or(Client::Claude);
                 let items = [ExportKind::Chat, ExportKind::Full, ExportKind::Raw, ExportKind::Pack]
                     .into_iter()
-                    .map(|k| item("⇩", k.label(), "", Act::Export(k)))
+                    .map(|k| item("⇩", k.label_for(c), "", Act::Export(k)))
                     .collect();
                 let title = format!("导出到 {}", tilde(&ops::exports_dir(&proj_dir).display().to_string()));
                 self.modals.push(Modal::Menu { title, items, sel: 0 });
@@ -750,7 +773,7 @@ impl App {
                         self.info_with_open(
                             "已导出",
                             vec![
-                                format!("{} · {}", k.label(), human_size(size)),
+                                format!("{} · {}", k.label_for(s.client), human_size(size)),
                                 if n > 0 {
                                     format!("已遮盖 {n} 处疑似密钥")
                                 } else {
@@ -856,7 +879,7 @@ impl App {
                 self.modals.pop();
                 self.project_menu();
                 if let Some(Modal::Menu { sel, .. }) = self.modals.last_mut() {
-                    *sel = 4;
+                    *sel = 5;
                 }
             }
             Act::ProjRemove => {
@@ -1303,7 +1326,7 @@ impl App {
             } else if self.reg.projects.is_empty() {
                 ""
             } else {
-                "这个项目下还没有 Claude / Codex 会话"
+                "这个项目下还没有 Claude / Codex / OpenCode 会话"
             };
             f.render_widget(
                 Paragraph::new(vec![Line::default(), Line::styled(msg, Style::new().fg(MUTED))])

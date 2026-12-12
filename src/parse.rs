@@ -95,10 +95,10 @@ pub fn is_context_text(t: &str) -> bool {
 }
 
 pub fn parse(client: &str, v: &Value, lim: Limits) -> Parsed {
-    if client == "claude" {
-        claude(v, lim)
-    } else {
-        codex(v, lim)
+    match client {
+        "claude" => claude(v, lim),
+        "opencode" => opencode(v, lim),
+        _ => codex(v, lim),
     }
 }
 
@@ -273,6 +273,75 @@ pub fn codex(v: &Value, lim: Limits) -> Parsed {
     p
 }
 
+/// One line of teri's OpenCode JSONL (see `opencode.rs`).
+pub fn opencode(v: &Value, lim: Limits) -> Parsed {
+    match v["kind"].as_str().unwrap_or("") {
+        "session" => {
+            let mut p = blank("system", "meta");
+            p.session_id = s(&v["info"]["id"]);
+            p.cwd = s(&v["info"]["location"]["directory"]);
+            p.ts = v["info"]["time"]["created"].as_i64();
+            p
+        }
+        "message" => {
+            let m = &v["message"];
+            let ty = m["type"].as_str().unwrap_or("");
+            let text = m["text"].as_str().unwrap_or("").to_string();
+            let mut p = match ty {
+                "user" if !is_context_text(&text) => {
+                    let mut p = blank("user", "message");
+                    p.text = trunc(&text, lim.msg);
+                    p
+                }
+                "user" | "synthetic" | "system" => {
+                    let mut p = blank(if ty == "user" { "user" } else { "system" }, "context");
+                    p.text = trunc(&text, lim.tool);
+                    p
+                }
+                _ => blank("system", "meta"),
+            };
+            p.uuid = s(&m["id"]);
+            p.ts = m["time"]["created"].as_i64();
+            p
+        }
+        "part" => {
+            let pt = &v["part"];
+            let mut p = match pt["type"].as_str().unwrap_or("") {
+                "text" => {
+                    let mut p = blank("assistant", "message");
+                    p.text = trunc(pt["text"].as_str().unwrap_or(""), lim.msg);
+                    p
+                }
+                "reasoning" => {
+                    let mut p = blank("assistant", "reasoning");
+                    p.text = trunc(pt["text"].as_str().unwrap_or(""), lim.tool);
+                    p
+                }
+                "tool" => {
+                    let name = pt["name"].as_str().unwrap_or("tool");
+                    let input = &pt["state"]["input"];
+                    let mut p = blank("assistant", "tool_call");
+                    p.text = match input["command"].as_str() {
+                        Some(c) => format!("[{name}] $ {}", trunc(c, lim.args)),
+                        None => format!("[{name}] {}", trunc(&input.to_string(), lim.args)),
+                    };
+                    p
+                }
+                _ => blank("system", "meta"),
+            };
+            p.ts = v["time"].as_i64();
+            p
+        }
+        "tool_output" => {
+            let mut p = blank("tool", "tool_result");
+            p.text = trunc(v["text"].as_str().unwrap_or(""), lim.tool);
+            p.ts = v["time"].as_i64();
+            p
+        }
+        _ => blank("system", "meta"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +351,26 @@ mod tests {
         let p = codex(&v, INDEX);
         assert_eq!((p.role.as_str(), p.kind.as_str(), p.pos), ("user", "message", Some(7)));
         assert!(p.text.contains("CASA"));
+    }
+    #[test]
+    fn opencode_lines() {
+        let v: Value =
+            serde_json::from_str(r#"{"kind":"part","message_id":"m","time":5,"part":{"type":"text","text":"好了"}}"#)
+                .unwrap();
+        let p = opencode(&v, INDEX);
+        assert_eq!(
+            (p.role.as_str(), p.kind.as_str(), p.ts),
+            ("assistant", "message", Some(5))
+        );
+        let v: Value = serde_json::from_str(
+            r#"{"kind":"message","message":{"id":"m","type":"user","text":"修一下","time":{"created":3}}}"#,
+        )
+        .unwrap();
+        let p = opencode(&v, INDEX);
+        assert_eq!(
+            (p.role.as_str(), p.kind.as_str(), p.text.as_str()),
+            ("user", "message", "修一下")
+        );
     }
     #[test]
     fn claude_tool_result() {

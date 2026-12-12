@@ -1,6 +1,6 @@
 # teri user guide
 
-`teri` is a local session manager for Claude Code and Codex on **Linux** and **macOS**. The interface is in Simplified Chinese. You can do everything with the arrow keys, Enter and Esc.
+`teri` is a local session manager for Claude Code, Codex and OpenCode on **Linux** and **macOS**. The interface is in Simplified Chinese. You can do everything with the arrow keys, Enter and Esc.
 
 ## Adding a project
 
@@ -17,7 +17,7 @@ The screen has four panels:
 
 1. **Projects:** name, session count and archive state. ● means everything is archived; ◐ means some sessions have new content.
 2. **Activity:** messages per day for the selected project.
-3. **Sessions:** newest first. `CL` is Claude Code, `CX` is Codex. The rightmost column is the archive state:
+3. **Sessions:** newest first. `CL` is Claude Code, `CX` is Codex, `OC` is OpenCode. The rightmost column is the archive state:
    - ● archived
    - ◐ new content not yet archived
    - ○ never archived
@@ -37,7 +37,7 @@ Sessions without a single prompt are not listed.
 
 ## Resuming a session
 
-Press Enter on a session and choose 继续这个会话 (resume), or press `c`. teri pauses its UI and runs `claude --resume <id>` or `codex resume <id>` in the session's original working directory. When you leave Claude or Codex, teri comes back and refreshes the list.
+Press Enter on a session and choose 继续这个会话 (resume), or press `c`. teri pauses its UI and runs `claude --resume <id>`, `codex resume <id>` or `opencode --session <id>` in the session's original working directory. When you leave Claude or Codex, teri comes back and refreshes the list.
 
 A session whose original file is gone (◌) has to be restored from the archive before you can resume it.
 
@@ -47,8 +47,8 @@ When a session has grown too long, or you want to continue in the other product:
 
 | Menu item | Result |
 | --- | --- |
-| Compress and continue in Codex / Claude | A new session in the other product, with the handoff pack as its first message |
-| Compress and start a new Claude / Codex session | Same product; the new session carries only the compressed context |
+| Compress and continue in Claude / Codex / OpenCode | A new session in another product, with the handoff pack as its first message; one entry per other product |
+| Compress and start a new session in the same product | Same product; the new session carries only the compressed context |
 | Pack only | Writes the file without starting a session. You can open it in your pager |
 
 A handoff pack holds the project directory, the Git state, the path of the original session file, the first two prompts, and as many recent turns as fit in about 100 KB. Tool output is dropped and secrets are masked. The new session first sums up the goal, progress and next step, then waits for you to confirm before it changes anything.
@@ -83,15 +83,15 @@ Only whole path segments are rewritten, so `/a/p` never touches `/a/p2`. If the 
 - **Restore:** for a session whose file is gone (◌), choose 从归档恢复 (restore). teri writes it back to its original path after checking its SHA-256, and never overwrites an existing file.
 - **Delete:** 删除 in the session menu, or press `d`. teri archives the session first and deletes it only after checking that the archive matches the file. It will not delete a session that is still being written. The confirm dialog selects Cancel by default.
 
-Archives live in `~/.local/share/teri/archive/{claude,codex}/`. Each session has a `.jsonl.gz` file and a matching `.json` file with its original path, byte count, SHA-256, archive time and stats. If an original file gets shorter or is rewritten, teri renames the older archive with a timestamp and keeps it.
+Archives live in `~/.local/share/teri/archive/{claude,codex,opencode}/`. Each session has a `.jsonl.gz` file and a matching `.json` file with its original path, byte count, SHA-256, archive time and stats. If an original file gets shorter or is rewritten, teri renames the older archive with a timestamp and keeps it.
 
 ## New sessions
 
-Press Enter on a project and choose 新建 Claude 会话 or 新建 Codex 会话 to start that program in the project directory.
+Press Enter on a project and choose 新建 Claude 会话, 新建 Codex 会话 or 新建 OpenCode 会话 to start that program in the project directory.
 
 ## Search
 
-Press `/` in the session list and type. teri searches titles, session ids, client names (`claude` / `codex`) and model names. Separate words with spaces; all of them must match. Press Enter or ↓ to finish typing, or Esc to clear the search.
+Press `/` in the session list and type. teri searches titles, session ids, client names (`claude` / `codex` / `opencode`) and model names. Separate words with spaces; all of them must match. Press Enter or ↓ to finish typing, or Esc to clear the search.
 
 ## Command line
 
@@ -112,6 +112,6 @@ teri --version
 
 **teri starts the wrong `claude`.** Set the program path with `TERI_CLAUDE_BIN` / `TERI_CODEX_BIN`.
 
-**My Claude Code or Codex data is not in the default place.** teri reads `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, the same as those tools.
+**My Claude Code, Codex or OpenCode data is not in the default place.** teri reads `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `XDG_DATA_HOME`, the same as those tools. You can also point at the OpenCode database directly with `TERI_OPENCODE_DB`.
 
 **I want teri's data somewhere else.** Set `TERI_HOME`.

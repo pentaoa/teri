@@ -1,4 +1,5 @@
 mod model;
+mod opencode;
 mod ops;
 mod parse;
 mod tui;
@@ -7,7 +8,7 @@ mod util;
 use model::*;
 use util::*;
 
-const USAGE: &str = r#"teri — 本地 Claude Code / Codex 会话管理
+const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管理
 
   teri                 把当前目录加入管理名单（已在名单里则跳过），打开界面
   teri open            只打开界面，不加入当前目录
@@ -22,7 +23,8 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex 会话管理
 
 数据：~/.local/share/teri（项目名单、索引缓存、archive/ 归档、packs/ 压缩包）
 导出：~/teri-exports/<项目>/
-环境变量：TERI_HOME、TERI_EXPORT_DIR、TERI_CLAUDE_BIN、TERI_CODEX_BIN
+环境变量：TERI_HOME、TERI_EXPORT_DIR、TERI_CLAUDE_BIN、TERI_CODEX_BIN、
+          TERI_OPENCODE_BIN、TERI_OPENCODE_DB
 "#;
 
 fn main() {
@@ -164,7 +166,7 @@ fn sessions(args: &Args) -> R<()> {
             Arch::Only => "◌",
         };
         println!(
-            "{a} {:<6} {}  {:>4} 条  {:<12} {:>8}  {}",
+            "{a} {:<8} {:<36}  {:>4} 条  {:<12} {:>8}  {}",
             s.client.key(),
             s.meta.id,
             s.meta.msgs,

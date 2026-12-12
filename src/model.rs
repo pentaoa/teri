@@ -18,31 +18,43 @@ use std::path::{Path, PathBuf};
 pub enum Client {
     Claude,
     Codex,
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
+
+pub const CLIENTS: [Client; 3] = [Client::Claude, Client::Codex, Client::OpenCode];
 
 impl Client {
     pub fn key(self) -> &'static str {
         match self {
             Client::Claude => "claude",
             Client::Codex => "codex",
+            Client::OpenCode => "opencode",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Client::Claude => "Claude",
             Client::Codex => "Codex",
+            Client::OpenCode => "OpenCode",
         }
     }
+    /// Default target for a cross-product handoff.
     pub fn other(self) -> Client {
         match self {
             Client::Claude => Client::Codex,
-            Client::Codex => Client::Claude,
+            Client::Codex | Client::OpenCode => Client::Claude,
         }
+    }
+    /// Whether teri can copy / move this client's sessions between projects.
+    pub fn can_copy(self) -> bool {
+        self != Client::OpenCode
     }
     pub fn bin(self) -> String {
         let (var, def) = match self {
             Client::Claude => ("TERI_CLAUDE_BIN", "claude"),
             Client::Codex => ("TERI_CODEX_BIN", "codex"),
+            Client::OpenCode => ("TERI_OPENCODE_BIN", "opencode"),
         };
         std::env::var(var).unwrap_or_else(|_| def.into())
     }
@@ -213,6 +225,10 @@ impl Session {
     }
     /// Open the session's JSONL, from the native file or from the archive.
     pub fn reader(&self) -> R<Box<dyn BufRead>> {
+        if self.client == Client::OpenCode && self.path.is_some() {
+            let data = crate::opencode::jsonl(&self.meta.id)?;
+            return Ok(Box::new(io::Cursor::new(data)));
+        }
         if let Some(p) = &self.path {
             if let Ok(f) = fs::File::open(p) {
                 return Ok(Box::new(BufReader::with_capacity(1 << 16, f)));
@@ -224,6 +240,9 @@ impl Session {
     }
     /// Only the last `bytes` of the native file (fast preview); falls back to the whole archive.
     pub fn tail_reader(&self, bytes: u64) -> R<Box<dyn BufRead>> {
+        if self.client == Client::OpenCode {
+            return self.reader();
+        }
         if let Some(p) = &self.path {
             if let Ok(mut f) = fs::File::open(p) {
                 let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -421,6 +440,8 @@ pub fn scan() -> Vec<Session> {
     }
     let _ = mkdir_private(&data_dir());
     let _ = write_json(&cache_path(), &nc);
+    // OpenCode lives in SQLite; its aggregate query is fast enough to run every time
+    sessions.extend(crate::opencode::scan());
 
     // archive state
     let arch = archive_index();
@@ -614,6 +635,7 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                     }
                 }
             }
+            Client::OpenCode => {}
             Client::Codex => {
                 let pt = payload_type(l);
                 let t = if (l.contains("\"type\":\"session_meta\"") || l.contains("\"type\": \"session_meta\""))
@@ -731,7 +753,7 @@ fn archive_meta_file(c: Client, id: &str) -> PathBuf {
 
 pub fn archive_index() -> HashMap<(Client, String), ArchMeta> {
     let mut m = HashMap::new();
-    for c in [Client::Claude, Client::Codex] {
+    for c in CLIENTS {
         if let Ok(rd) = fs::read_dir(archive_root().join(c.key())) {
             for e in rd.flatten() {
                 let p = e.path();
@@ -772,12 +794,18 @@ pub fn archive(s: &Session) -> R<bool> {
     }
     let dir = archive_root().join(s.client.key());
     mkdir_private(&dir).ctx("create archive dir")?;
-    let mut f = fs::File::open(src).ctx(format!("open {}", src.display()))?;
-    let md = f.metadata().ctx("stat")?;
-    let (size, mtime) = (md.len(), mtime_ms(&md));
-    // Snapshot exactly `size` bytes; a writer may still be appending.
-    let mut data = Vec::with_capacity(size as usize);
-    (&mut f).take(size).read_to_end(&mut data).ctx("read")?;
+    let (data, size, mtime) = if s.client == Client::OpenCode {
+        // size / mtime are the session's own (bytes in the database, time_updated)
+        (crate::opencode::jsonl(&s.meta.id)?, s.size, s.mtime)
+    } else {
+        let mut f = fs::File::open(src).ctx(format!("open {}", src.display()))?;
+        let md = f.metadata().ctx("stat")?;
+        let (size, mtime) = (md.len(), mtime_ms(&md));
+        // Snapshot exactly `size` bytes; a writer may still be appending.
+        let mut data = Vec::with_capacity(size as usize);
+        (&mut f).take(size).read_to_end(&mut data).ctx("read")?;
+        (data, size, mtime)
+    };
     let tmp = dir.join(format!(".{}.tmp{}", s.meta.id, std::process::id()));
     let gz_size = {
         let out = fs::File::create(&tmp).ctx("create temp")?;
@@ -798,7 +826,7 @@ pub fn archive(s: &Session) -> R<bool> {
     }
     fs::rename(&tmp, &dst).ctx("rename")?;
     let mut meta = s.meta.clone();
-    if data.len() as u64 != s.size {
+    if s.client != Client::OpenCode && data.len() as u64 != s.size {
         // re-derive stats for the exact bytes archived
         if let Ok(m) = read_meta_from(s.client, src, &data[..], &HashMap::new()) {
             let title = meta.title.clone();
@@ -827,6 +855,24 @@ pub fn archive(s: &Session) -> R<bool> {
 pub fn restore(s: &Session) -> R<PathBuf> {
     let a: ArchMeta = read_json(&archive_meta_file(s.client, &s.meta.id))?.ok_or("没有找到归档记录")?;
     let dst = PathBuf::from(&a.src);
+    if s.client == Client::OpenCode {
+        let f = fs::File::open(archive_file(s.client, &s.meta.id)).ctx("打开归档")?;
+        let mut data = Vec::new();
+        GzDecoder::new(f).read_to_end(&mut data).ctx("解压")?;
+        if hex(&Sha256::digest(&data)) != a.sha256 {
+            return Err("归档校验失败（SHA-256 不一致）".into());
+        }
+        crate::opencode::restore(&s.meta.id, &data)?;
+        // import stamps a new time_updated and stores parts inline; the content is the
+        // archived one, so record the new size / mtime to keep the archive current
+        if let Some(n) = crate::opencode::scan().into_iter().find(|n| n.meta.id == s.meta.id) {
+            let mut a = a;
+            a.size = n.size;
+            a.mtime = n.mtime;
+            write_json(&archive_meta_file(s.client, &s.meta.id), &a)?;
+        }
+        return Ok(dst);
+    }
     if dst.exists() {
         return Err(format!("{} 已存在，未覆盖", dst.display()));
     }

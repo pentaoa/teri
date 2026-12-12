@@ -5,11 +5,11 @@
 </p>
 
 <p align="center">
-  <strong>Claude Code 与 Codex 的本地会话管家</strong>
+  <strong>Claude Code、Codex 与 OpenCode 的本地会话管家</strong>
 </p>
 
 <p align="center">
-  <code>teri</code> 按项目收拢 Claude Code 和 Codex 的原生会话，放进一个 btop 风格的终端界面。用方向键浏览，按回车可以继续、压缩、转交或导出会话。原文件丢了，也能从归档找回。
+  <code>teri</code> 按项目收拢 Claude Code、Codex 和 OpenCode 的原生会话，放进一个 btop 风格的终端界面。用方向键浏览，按回车可以继续、压缩、转交或导出会话。原文件丢了，也能从归档找回。
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
   &nbsp;
   <img src="https://img.shields.io/badge/TUI-Ratatui-FFA4A4?style=flat-square&amp;labelColor=20252B" alt="Ratatui TUI">
   &nbsp;
-  <img src="https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex-BADFDB?style=flat-square&amp;labelColor=20252B" alt="Claude Code / Codex">
+  <img src="https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20OpenCode-BADFDB?style=flat-square&amp;labelColor=20252B" alt="Claude Code / Codex / OpenCode">
   &nbsp;
   <img src="https://img.shields.io/badge/License-MIT-20252B?style=flat-square" alt="MIT License">
 </p>
@@ -46,11 +46,11 @@
 ---
 
 > [!IMPORTANT]
-> **数据只在本机：** teri 不联网，也没有后台进程。它只读取 Claude Code 和 Codex 自己写下的会话文件。只有你在菜单里选择复制、移动、恢复或删除时，才会写入这些目录；删除前一定会先完整归档。
+> **数据只在本机：** teri 不联网，也没有后台进程。它只读取 Claude Code、Codex 和 OpenCode 自己写下的会话数据（OpenCode 的 SQLite 数据库以只读方式打开）。只有你在菜单里选择复制、移动、恢复或删除时，才会写入这些目录；删除前一定会先完整归档。
 
 ## 快速开始
 
-**需要：** Linux（x86_64 / arm64）或 macOS、Rust 稳定版，以及至少装了 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 或 [Codex CLI](https://github.com/openai/codex) 中的一个。日常用法见 [使用说明](docs/使用说明.md)。
+**需要：** Linux（x86_64 / arm64）或 macOS、Rust 稳定版，以及至少装了 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[Codex CLI](https://github.com/openai/codex) 或 [OpenCode](https://opencode.ai) 中的一个。日常用法见 [使用说明](docs/使用说明.md)。
 
 ```bash
 git clone https://github.com/pentaoa/teri.git
@@ -65,7 +65,7 @@ cargo install --path . --locked
 运行 `teri --version` 可查看已安装版本。
 
 > [!NOTE]
-> 继续会话或开新会话时，teri 会先把终端交给 `claude` / `codex`，等它们退出后再回到原来的界面，并重新扫描。按 <kbd>q</kbd> 或在最外层按 <kbd>Esc</kbd> 退出，不留任何进程。
+> 继续会话或开新会话时，teri 会先把终端交给 `claude` / `codex` / `opencode`，等它们退出后再回到原来的界面，并重新扫描。按 <kbd>q</kbd> 或在最外层按 <kbd>Esc</kbd> 退出，不留任何进程。
 
 ## 显示内容
 
@@ -73,7 +73,7 @@ cargo install --path . --locked
 | --- | --- |
 | **项目** | 已管理的目录、会话数，以及归档状态（● 全部已归档 / ◐ 有新内容） |
 | **活动** | btop 风格的柱状图，显示所选项目近 N 天每天的消息数，宽度随窗口自适应 |
-| **会话** | `CL` / `CX` 标签、标题、消息数、最近更新、文件大小和归档状态；Claude 标题依次取自定义标题、AI 标题、第一条提问，Codex 标题取线程名 |
+| **会话** | `CL` / `CX` / `OC` 标签、标题、消息数、最近更新、大小和归档状态；Claude 标题依次取自定义标题、AI 标题、第一条提问，Codex 标题取线程名，OpenCode 标题取会话标题 |
 | **预览** | 所选会话的模型、分支、工具调用次数，以及最近几轮对话；只读文件末尾，再大的会话也是瞬间显示 |
 | **全文** | 完整对话，按轮跳转，可切换是否显示工具调用和输出；英文按单词换行，中文按字符换行 |
 | **操作菜单** | 回车打开：继续、跨产品转交、压缩后重开、导出、复制或移动到其他项目、归档、恢复、删除 |
@@ -87,14 +87,14 @@ cargo install --path . --locked
 
 | 操作 | 做什么 |
 | --- | --- |
-| **继续这个会话** | 原生恢复：`claude --resume <id>` / `codex resume <id>`，在会话原来的工作目录里启动 |
-| **压缩后转到另一个产品继续** | 把会话压缩成交接包，在 Codex（或 Claude）里开新会话，交接包作为第一条消息 |
+| **继续这个会话** | 原生恢复：`claude --resume <id>` / `codex resume <id>` / `opencode --session <id>`，在会话原来的工作目录里启动 |
+| **压缩后转到另一个产品继续** | 把会话压缩成交接包，在另一个产品里开新会话（每个产品各有一项），交接包作为第一条消息 |
 | **压缩后开新的同产品会话** | 上下文太长时用：新会话只带压缩后的上下文 |
 | **只生成压缩包** | 写到 `~/.local/share/teri/packs/`，可以用分页器直接打开 |
-| **导出** | Markdown（只含对话）、Markdown（含工具调用和输出）、原始 JSONL、压缩交接包；导出前会遮盖密钥 |
-| **复制 / 移动到其他项目** | 改写会话里的项目路径并分配新的会话 ID，之后可以在目标目录里原生继续；移动 = 复制 + 原会话归档后删除 |
-| **立即归档 / 从归档恢复** | gzip 归档，记录 SHA-256；恢复时校验，原位置已有文件就不覆盖 |
-| **删除** | 先完整归档，确认归档和原文件一致后才删除；之后仍可以恢复 |
+| **导出** | Markdown（只含对话）、Markdown（含工具调用和输出）、原始 JSONL（OpenCode 为可 `opencode session import` 的 JSON）、压缩交接包；导出前会遮盖密钥 |
+| **复制 / 移动到其他项目** | 改写会话里的项目路径并分配新的会话 ID，之后可以在目标目录里原生继续；移动 = 复制 + 原会话归档后删除。OpenCode 会话暂不支持 |
+| **立即归档 / 从归档恢复** | gzip 归档，记录 SHA-256；恢复时校验，原位置已有文件就不覆盖。OpenCode 会话通过 `opencode session import` 恢复 |
+| **删除** | 先完整归档，确认归档和原文件一致后才删除（OpenCode 用 `opencode session delete`）；之后仍可以恢复 |
 
 </details>
 
@@ -123,7 +123,7 @@ cargo install --path . --locked
 | 项目 | → 或 l | 进入该项目的会话列表 |
 | 会话 | → 或 l | 打开全文 |
 | 会话 / 全文 | ← 或 h | 回到上一层 |
-| 项目 | Enter | 项目菜单：查看会话、新建 Claude / Codex 会话、归档全部、自动归档开关、移出名单 |
+| 项目 | Enter | 项目菜单：查看会话、新建 Claude / Codex / OpenCode 会话、归档全部、自动归档开关、移出名单 |
 | 会话 | Enter | 会话操作菜单 |
 | 菜单 | ↑ ↓ / Enter 或 → / Esc 或 ← | 选择 / 执行或进入子菜单 / 返回；数字键 1–9 直接跳到对应项 |
 | 确认框 | ← → / Enter / Esc | 在「取消」和「确定」之间切换 / 执行 / 取消；默认停在「取消」 |
@@ -176,7 +176,7 @@ teri sessions ~/projects/web-app
 | --- | --- |
 | `~/.local/share/teri/projects.json` | 管理名单和自动归档开关（遵循 `XDG_DATA_HOME`） |
 | `~/.local/share/teri/index-cache.json` | 会话元数据缓存，按文件大小和修改时间失效；删掉也无妨 |
-| `~/.local/share/teri/archive/` | `{claude,codex}/<会话ID>.jsonl.gz` 与同名 `.json`（原路径、字节数、SHA-256、统计） |
+| `~/.local/share/teri/archive/` | `{claude,codex,opencode}/<会话ID>.jsonl.gz` 与同名 `.json`（原路径、字节数、SHA-256、统计） |
 | `~/.local/share/teri/packs/` | 压缩交接包 |
 | `~/teri-exports/<项目>/` | 导出文件 |
 
@@ -184,23 +184,25 @@ teri sessions ~/projects/web-app
 | --- | --- |
 | `TERI_HOME` | 改变数据目录 |
 | `TERI_EXPORT_DIR` | 改变导出目录 |
-| `TERI_CLAUDE_BIN` / `TERI_CODEX_BIN` | 指定启动的 `claude` / `codex` 程序 |
+| `TERI_CLAUDE_BIN` / `TERI_CODEX_BIN` / `TERI_OPENCODE_BIN` | 指定启动的 `claude` / `codex` / `opencode` 程序 |
+| `TERI_OPENCODE_DB` | 指定 OpenCode 数据库，默认 `$XDG_DATA_HOME/opencode/opencode.db` |
 | `CLAUDE_CONFIG_DIR` / `CODEX_HOME` | 与 Claude Code / Codex 自己的含义一致，teri 从这里读会话 |
 
 原文件变短或被改写时，旧归档会改名保留，不会被覆盖。原文件消失后，会话仍然显示，标为 ◌，可以查看、导出或恢复。
 
 ## 工作原理
 
-teri 不运行常驻进程，也不使用异步运行时。启动时，后台线程列出 `~/.claude/projects/*/*.jsonl` 和 `~/.codex/sessions/**/rollout-*.jsonl`。对缓存里没有、或大小和修改时间变了的文件，按行做轻量识别：先看行首的 `type` 字段，只解析消息和工具调用相关的行，跳过加密推理这类大块内容；多个文件并行处理。结果写入缓存，再与归档索引合并。界面用 Ratatui 绘制，预览只读文件末尾 256 KB。
+teri 不运行常驻进程，也不使用异步运行时。启动时，后台线程列出 `~/.claude/projects/*/*.jsonl` 和 `~/.codex/sessions/**/rollout-*.jsonl`。对缓存里没有、或大小和修改时间变了的文件，按行做轻量识别：先看行首的 `type` 字段，只解析消息和工具调用相关的行，跳过加密推理这类大块内容；多个文件并行处理。结果写入缓存，再与归档索引合并。OpenCode 的会话存在 SQLite 里，teri 只读打开数据库，用聚合查询取统计；归档时把一个会话导出成 JSONL，内容和 `opencode session export` 一致，恢复时交给 `opencode session import`。界面用 Ratatui 绘制，预览只读文件末尾 256 KB。
 
 ```mermaid
 flowchart LR
     A[Claude Code<br/>~/.claude/projects] --> C[并行扫描<br/>大小 + mtime 缓存]
     B[Codex<br/>~/.codex/sessions] --> C
+    O[OpenCode<br/>opencode.db 只读] --> C
     C --> D[按 cwd 归到项目]
     E[归档索引<br/>archive/*.json] --> D
     D --> F[Ratatui 界面]
-    F -->|继续 / 新会话| G[claude / codex]
+    F -->|继续 / 新会话| G[claude / codex / opencode]
     F -->|压缩| H[交接包]
     F -->|归档 / 恢复| E
 ```
@@ -215,7 +217,8 @@ src/main.rs                    命令行入口与子命令
 src/tui.rs                     界面：面板、菜单、全文阅读、后台任务
 src/model.rs                   管理名单、会话扫描与缓存、归档与恢复
 src/ops.rs                     读取、导出、压缩交接包、复制和移动、删除、启动命令
-src/parse.rs                   Claude / Codex 原生记录 → 角色、类型、文本
+src/opencode.rs                OpenCode：只读 SQLite、导出 JSONL、import / delete
+src/parse.rs                   Claude / Codex / OpenCode 原生记录 → 角色、类型、文本
 src/util.rs                    时间、原子写、密钥遮盖、UUID
 ```
 

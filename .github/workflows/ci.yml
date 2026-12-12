@@ -28,7 +28,7 @@ env:
 
 jobs:
   lint:
-    name: Lint (rustfmt, clippy for Linux and macOS)
+    name: Lint (rustfmt, clippy)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -38,17 +38,13 @@ jobs:
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal \
-            --component clippy,rustfmt \
-            --target aarch64-apple-darwin
+            --component clippy,rustfmt
           rustup default stable
       - uses: Swatinem/rust-cache@v2
       - name: rustfmt
         run: cargo fmt --check
-      - name: clippy (Linux)
+      - name: clippy
         run: cargo clippy --all-targets --locked -- -D warnings
-      # Only pure-Rust dependencies, so the macOS code paths check from Linux.
-      - name: clippy (macOS, aarch64)
-        run: cargo clippy --all-targets --locked --target aarch64-apple-darwin -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -64,9 +60,13 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
       - uses: Swatinem/rust-cache@v2
+      # rusqlite bundles SQLite (C), so macOS is checked natively rather than cross-compiled
+      - name: clippy (macOS)
+        if: runner.os == 'macOS'
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --all-targets --locked
       - name: Release build

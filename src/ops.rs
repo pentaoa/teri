@@ -235,7 +235,14 @@ pub fn pack(s: &Session, project: &str, budget: usize) -> R<(String, usize)> {
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| archive_file(s.client, &s.meta.id).display().to_string());
-    head.push_str(&format!("- 原始会话：`{src}`（需要细节时可以直接读取）\n"));
+    if s.client == Client::OpenCode && s.path.is_some() {
+        head.push_str(&format!(
+            "- 原始会话：可用 `opencode session export {}` 查看（需要细节时）\n",
+            s.meta.id
+        ));
+    } else {
+        head.push_str(&format!("- 原始会话：`{src}`（需要细节时可以直接读取）\n"));
+    }
 
     // always keep the first two user requests (the goal), then fill from the end
     let mut keep = vec![false; entries.len()];
@@ -337,6 +344,14 @@ pub enum ExportKind {
 }
 
 impl ExportKind {
+    /// Label shown in the export menu for a session of `c`.
+    pub fn label_for(self, c: Client) -> &'static str {
+        if self == ExportKind::Raw && c == Client::OpenCode {
+            "原始 JSON（可用 opencode session import 导入）"
+        } else {
+            self.label()
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             ExportKind::Chat => "Markdown · 只含对话",
@@ -377,6 +392,11 @@ pub fn export(s: &Session, kind: ExportKind, project: &str) -> R<(PathBuf, usize
             let (t, n) = pack(s, project, PACK_BUDGET)?;
             (format!("{base}-pack.md"), t.into_bytes(), n)
         }
+        ExportKind::Raw if s.client == Client::OpenCode => {
+            let v = crate::opencode::to_import(&read_all(s)?)?;
+            let (t, n) = redact(&serde_json::to_string_pretty(&v).ctx("encode")?);
+            (format!("{base}.json"), t.into_bytes(), n)
+        }
         ExportKind::Raw => {
             let raw = read_all(s)?;
             let mut out = Vec::with_capacity(raw.len());
@@ -415,6 +435,7 @@ pub fn copy_to(s: &Session, from_root: &str, to_root: &str) -> R<(String, PathBu
     let new_id = match s.client {
         Client::Claude => uuid_v4(),
         Client::Codex => uuid_v7(),
+        Client::OpenCode => return Err("OpenCode 会话暂不支持复制或移动".into()),
     };
     let old_cwd = if s.meta.cwd.is_empty() {
         from_root.to_string()
@@ -434,6 +455,7 @@ pub fn copy_to(s: &Session, from_root: &str, to_root: &str) -> R<(String, PathBu
     }
     let dst = match s.client {
         Client::Claude => claude_dir_for(&new_cwd).join(format!("{new_id}.jsonl")),
+        Client::OpenCode => unreachable!("rejected above"),
         Client::Codex => {
             let (y, m, d, h, mi, se) = local_parts(now_ms());
             codex_home()
@@ -458,6 +480,17 @@ pub fn delete(s: &Session) -> R<()> {
     let Some(p) = &s.path else {
         return Err("这个会话只剩归档了".into());
     };
+    if s.client == Client::OpenCode {
+        let mut cur = s.clone();
+        cur.arch = Arch::Stale;
+        archive(&cur)?;
+        let idx = archive_index();
+        let a = idx.get(&(s.client, s.meta.id.clone())).ok_or("归档后没找到归档记录")?;
+        if a.mtime != s.mtime {
+            return Err("会话还在更新，先不删".into());
+        }
+        return crate::opencode::delete(&s.meta.id);
+    }
     // always re-archive so the archive holds exactly the bytes being deleted
     let mut cur = s.clone();
     cur.arch = Arch::Stale;
@@ -488,6 +521,9 @@ pub fn resume_cmd(s: &Session, fallback_dir: &str) -> Command {
         Client::Codex => {
             c.arg("resume").arg(&s.meta.id);
         }
+        Client::OpenCode => {
+            c.arg("--session").arg(&s.meta.id);
+        }
     }
     c.current_dir(dir);
     c
@@ -496,6 +532,9 @@ pub fn resume_cmd(s: &Session, fallback_dir: &str) -> Command {
 pub fn new_cmd(client: Client, dir: &str, prompt: Option<&str>) -> Command {
     let mut c = Command::new(client.bin());
     if let Some(p) = prompt {
+        if client == Client::OpenCode {
+            c.arg("--prompt");
+        }
         c.arg(p);
     }
     c.current_dir(dir);
