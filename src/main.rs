@@ -1,5 +1,7 @@
 mod context;
 mod hook;
+mod marks;
+mod memory;
 mod model;
 mod opencode;
 mod ops;
@@ -24,8 +26,24 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管�
   teri archive [--all] 归档当前项目（或全部项目）有新内容的会话，适合放进 cron
   teri ctx <会话ID>    上下文分析：用量、构成、压缩记录、能省下的
   teri slim <会话ID>   瘦身：复制出一个大段工具输出换成一行说明的新会话
-  teri pack <会话ID> [--level 1|2|3]
+  teri pack <会话ID>... [--level 1|2|3]
+                       给多个 ID 时合并成一个交接包
                        生成压缩包，打印路径（3 = 调用 claude / codex 写摘要）
+  teri fork <会话ID> [--turn N]
+                       分叉：保留前 N 轮（默认全部），打印继续新会话的命令
+  teri stats [目录] [--all] [--days N]
+                       用量统计：各客户端的会话、消息、token（含子代理）、费用（OpenCode 自己记的）
+  teri rename <会话ID> <新标题>
+                       改名：写各客户端自己的标题记录，在 Claude / Codex / OpenCode 里也能看到
+  teri memory [目录] [--link]
+                       项目记忆文件状态；--link 让 CLAUDE.md 用 @AGENTS.md 引用 AGENTS.md
+  teri brief [目录] [--write]
+                       用 claude / codex 从最近的会话提炼项目简报；--write 写进 AGENTS.md 的 teri 区块
+  teri grep <关键词> [--all] [--in 目录]
+                       全文搜索：在会话的对话、工具调用和输出里找（不区分大小写）
+  teri prune --days N [--all] [--yes]
+                       清理：把 N 天没动过的会话完整归档后从原位置删除（默认只列出，--yes 才执行）
+  teri statusline      Claude 状态栏：上下文水位、压缩次数、快满时提醒（由压缩策略面板安装）
   teri help | version
 
 界面里：↑↓ 选择 · → 进入 · ← 返回 · ⏎ 操作菜单 · Esc 返回/退出 · ? 帮助
@@ -34,7 +52,8 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管�
 导出：~/teri-exports/<项目>/
 环境变量：TERI_HOME、TERI_EXPORT_DIR、TERI_CLAUDE_BIN、TERI_CODEX_BIN、
           TERI_OPENCODE_BIN、TERI_OPENCODE_DB、TERI_SUMMARIZER、
-          TERI_CLAUDE_WINDOW、TERI_CODEX_WINDOW、TERI_OPENCODE_WINDOW
+          TERI_CLAUDE_WINDOW、TERI_CODEX_WINDOW、TERI_OPENCODE_WINDOW、
+          TERI_PACK_PCT、TERI_STATUSLINE_WARN
 "#;
 
 fn main() {
@@ -62,6 +81,30 @@ fn main() {
             let (id, path, saved) = ops::slim_copy(&s)?;
             eprintln!("新会话 {id}，省下约 {} token", human_tokens(saved));
             println!("{}", path.display());
+            Ok(())
+        }),
+        "statusline" => hook::statusline(),
+        "stats" => stats_cmd(&args),
+        "prune" => prune_cmd(&args),
+        "grep" | "search" => grep_cmd(&args),
+        "brief" => brief_cmd(&args),
+        "memory" => memory_cmd(&args),
+        "rename" => {
+            let title = args.pos.get(1..).map(|v| v.join(" ")).unwrap_or_default();
+            find_session(&args)
+                .and_then(|s| ops::rename(&s, &title))
+                .map(|_| println!("已改名：{title}"))
+        }
+        "fork" => find_session(&args).and_then(|s| {
+            let turns = match args.opt("turn") {
+                Some(t) => t.parse().map_err(|_| "--turn 要是数字")?,
+                None => s.meta.user_msgs as usize,
+            };
+            let (c, what) = ops::fork_at(&s, turns, ".")?;
+            eprintln!("{what}");
+            let prog = c.get_program().to_string_lossy().into_owned();
+            let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            println!("{prog} {}", args.join(" "));
             Ok(())
         }),
         // run by the compaction hooks teri installs; reads the hook JSON on stdin
@@ -145,6 +188,336 @@ fn group(reg: &Registry, all: &[Session]) -> Vec<Vec<usize>> {
     g
 }
 
+fn stats_cmd(args: &Args) -> R<()> {
+    let reg = Registry::load()?;
+    let all = scan();
+    let now = now_ms();
+    let days: Option<i64> = args.opt("days").and_then(|d| d.parse().ok());
+    let since = days.map(|d| now - d * 86_400_000).unwrap_or(0);
+    let roots: Vec<String> = if args.flag("all") {
+        reg.projects.iter().map(|p| p.path.clone()).collect()
+    } else {
+        let d = dir_arg(args);
+        let pi = reg.find(&d).ok_or_else(|| format!("{d} 不在名单里（或者用 --all）"))?;
+        vec![reg.projects[pi].path.clone()]
+    };
+    let picked: Vec<&Session> = all
+        .iter()
+        .filter(|s| s.meta.last_ts >= since)
+        .filter(|s| {
+            reg.find(&s.meta.cwd)
+                .is_some_and(|i| roots.contains(&reg.projects[i].path))
+        })
+        .collect();
+    let scope = if args.flag("all") {
+        format!("全部 {} 个项目", roots.len())
+    } else {
+        roots[0].replace(&home().display().to_string(), "~")
+    };
+    println!(
+        "{scope} · {}\n",
+        days.map(|d| format!("近 {d} 天")).unwrap_or_else(|| "全部时间".into())
+    );
+    let row = |cells: [String; 8]| {
+        let w = [8usize, 7, 7, 9, 9, 9, 9, 8];
+        let mut o = String::new();
+        for (i, c) in cells.iter().enumerate() {
+            let pad = " ".repeat(w[i].saturating_sub(unicode_width::UnicodeWidthStr::width(c.as_str())));
+            if i == 0 {
+                o.push_str(&format!("{c}{pad}"));
+            } else {
+                o.push_str(&format!(" {pad}{c}"));
+            }
+        }
+        println!("{o}");
+    };
+    row(["客户端", "会话", "消息", "输入", "缓存读", "输出", "合计", "费用"].map(String::from));
+    let mut tot = model::Spent::default();
+    let (mut ts, mut tm, mut tc, mut cost_all) = (0usize, 0u64, 0u32, 0f64);
+    for c in CLIENTS {
+        let ss: Vec<&&Session> = picked.iter().filter(|s| s.client == c).collect();
+        if ss.is_empty() {
+            continue;
+        }
+        let mut sp = model::Spent::default();
+        let mut msgs = 0u64;
+        let mut cost = 0f64;
+        let mut top = 0usize;
+        for s in &ss {
+            sp.add(&s.meta.spent);
+            msgs += s.meta.msgs as u64;
+            cost += s.meta.cost.unwrap_or(0.0);
+            tc += s.meta.compactions;
+            if s.meta.parent.is_none() {
+                top += 1;
+            }
+        }
+        let kids = ss.len() - top;
+        row([
+            c.label().to_string(),
+            if kids > 0 {
+                format!("{top}+{kids}")
+            } else {
+                top.to_string()
+            },
+            msgs.to_string(),
+            human_tokens(sp.input),
+            human_tokens(sp.cached),
+            human_tokens(sp.output),
+            human_tokens(sp.total()),
+            if cost > 0.0 {
+                format!("${cost:.2}")
+            } else {
+                "—".into()
+            },
+        ]);
+        tot.add(&sp);
+        ts += ss.len();
+        tm += msgs;
+        cost_all += cost;
+    }
+    row([
+        "合计".to_string(),
+        ts.to_string(),
+        tm.to_string(),
+        human_tokens(tot.input),
+        human_tokens(tot.cached),
+        human_tokens(tot.output),
+        human_tokens(tot.total()),
+        if cost_all > 0.0 {
+            format!("${cost_all:.2}")
+        } else {
+            "—".into()
+        },
+    ]);
+    println!("\n会话数里 a+b 表示 a 个主会话、b 个子代理会话；原生压缩共 {tc} 次。");
+    println!("token 取自各客户端自己的记录；费用只有 OpenCode 记录，Claude / Codex 不记，teri 也不估算。");
+    // daily messages, last 14 days
+    let mut per_day: std::collections::HashMap<i64, u32> = std::collections::HashMap::new();
+    for s in &picked {
+        for (d, n) in &s.meta.days {
+            *per_day.entry(*d).or_default() += n;
+        }
+    }
+    let today = local_day(now);
+    let row: Vec<u32> = (0..14)
+        .rev()
+        .map(|i| *per_day.get(&(today - i)).unwrap_or(&0))
+        .collect();
+    let mx = row.iter().copied().max().unwrap_or(0).max(1);
+    let bars: String = row
+        .iter()
+        .map(|&n| {
+            let lv = ['·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+            if n == 0 {
+                lv[0]
+            } else {
+                lv[1 + (n as usize * 7 / mx as usize).min(7)]
+            }
+        })
+        .collect();
+    println!("\n近 14 天每天的消息  {bars}  （最多 {mx} 条/天）");
+    let mut big: Vec<&&Session> = picked.iter().filter(|s| s.meta.spent.total() > 0).collect();
+    big.sort_by_key(|s| std::cmp::Reverse(s.meta.spent.total()));
+    if !big.is_empty() {
+        println!("\n最耗 token 的会话");
+        for s in big.iter().take(5) {
+            println!(
+                "  {:>8}  {:<8} {}  {}",
+                human_tokens(s.meta.spent.total()),
+                s.client.key(),
+                s.short_id(),
+                one_line(&s.title(), 50)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn project_arg(args: &Args) -> R<String> {
+    let reg = Registry::load()?;
+    let d = dir_arg(args);
+    let pi = reg.find(&d).ok_or_else(|| format!("{d} 不在名单里"))?;
+    Ok(reg.projects[pi].path.clone())
+}
+
+fn memory_cmd(args: &Args) -> R<()> {
+    let project = project_arg(args)?;
+    if args.flag("link") {
+        let p = memory::link_claude(&project)?;
+        println!("已在 {} 里加上 @AGENTS.md（改动前的文件有备份）", p.display());
+        return Ok(());
+    }
+    let st = memory::status(&project);
+    let show = |p: &Option<std::path::PathBuf>| {
+        p.as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "（没有）".into())
+    };
+    println!("AGENTS.md  {}  ← Codex、OpenCode 原生读取", show(&st.agents));
+    println!("CLAUDE.md  {}  ← Claude Code 原生读取", show(&st.claude));
+    println!(
+        "Claude 是否读到 AGENTS.md：{}",
+        if st.linked {
+            "是（CLAUDE.md 里有 @AGENTS.md）"
+        } else if st.agents.is_some() {
+            "否 —— 运行 teri memory --link"
+        } else {
+            "—"
+        }
+    );
+    println!(
+        "teri 项目简报：{}",
+        if st.brief {
+            "已写入 AGENTS.md"
+        } else {
+            "没有 —— 运行 teri brief --write"
+        }
+    );
+    Ok(())
+}
+
+fn brief_cmd(args: &Args) -> R<()> {
+    let project = project_arg(args)?;
+    let all = scan();
+    eprintln!("正在用最近的会话提炼简报…");
+    let (who, text) = memory::brief(&all, &project)?;
+    println!("{text}");
+    if args.flag("write") {
+        let p = memory::write_brief(&project, &text)?;
+        eprintln!(
+            "\n已写入 {}（{} 生成，teri 区块；改动前的文件有备份）",
+            p.display(),
+            who.label()
+        );
+        let st = memory::status(&project);
+        if !st.linked {
+            eprintln!("Claude 还读不到 AGENTS.md：运行 teri memory --link");
+        }
+    }
+    Ok(())
+}
+
+fn grep_cmd(args: &Args) -> R<()> {
+    let q = args.pos.join(" ");
+    if q.trim().is_empty() {
+        return Err("要给出搜索的词".into());
+    }
+    let reg = Registry::load()?;
+    let all = scan();
+    let root = if args.flag("all") {
+        None
+    } else {
+        let d = args.opt("in").map(canon).unwrap_or_else(|| canon("."));
+        let pi = reg.find(&d).ok_or_else(|| format!("{d} 不在名单里（或者用 --all）"))?;
+        Some(reg.projects[pi].path.clone())
+    };
+    let which: Vec<usize> = (0..all.len())
+        .filter(|&i| {
+            let s = &all[i];
+            reg.find(&s.meta.cwd)
+                .is_some_and(|pi| root.as_ref().is_none_or(|r| *r == reg.projects[pi].path))
+        })
+        .collect();
+    let limit: usize = args.opt("limit").and_then(|n| n.parse().ok()).unwrap_or(50);
+    let hits = ops::search(&all, &which, &q, limit);
+    if hits.is_empty() {
+        println!("没有找到「{q}」");
+        return Ok(());
+    }
+    for h in &hits {
+        let s = &all[h.sess];
+        let who = match (h.kind.as_str(), h.role.as_str()) {
+            ("message", "user") => "你",
+            ("message", _) => "答",
+            ("tool_call", _) => "调用",
+            ("tool_result", _) => "输出",
+            _ => "其他",
+        };
+        println!(
+            "{:<8} {}  {:<12} {:<4} {}",
+            s.client.key(),
+            s.short_id(),
+            h.ts.map(|t| ago(t, now_ms())).unwrap_or_default(),
+            who,
+            h.snippet
+        );
+    }
+    if hits.len() == limit {
+        println!("（只显示前 {limit} 条，用 --limit 调整）");
+    }
+    Ok(())
+}
+
+fn prune_cmd(args: &Args) -> R<()> {
+    let days: i64 = args
+        .opt("days")
+        .ok_or("要给出 --days N（N 天没有更新的会话）")?
+        .parse()
+        .map_err(|_| "--days 要是数字")?;
+    if days < 1 {
+        return Err("--days 至少是 1".into());
+    }
+    let reg = Registry::load()?;
+    let roots: Vec<String> = if args.flag("all") {
+        reg.projects.iter().map(|p| p.path.clone()).collect()
+    } else {
+        let d = dir_arg(args);
+        let pi = reg.find(&d).ok_or_else(|| format!("{d} 不在名单里（或者用 --all）"))?;
+        vec![reg.projects[pi].path.clone()]
+    };
+    let cut = now_ms() - days * 86_400_000;
+    let all = scan();
+    let old: Vec<&Session> = all
+        .iter()
+        .filter(|s| s.path.is_some() && s.meta.last_ts > 0 && s.meta.last_ts < cut)
+        .filter(|s| {
+            reg.find(&s.meta.cwd)
+                .is_some_and(|i| roots.contains(&reg.projects[i].path))
+        })
+        .collect();
+    if old.is_empty() {
+        println!("没有超过 {days} 天未更新的会话");
+        return Ok(());
+    }
+    let bytes: u64 = old.iter().map(|s| s.size).sum();
+    let now = now_ms();
+    for s in &old {
+        println!(
+            "{:<8} {}  {:<12} {:>8}  {}",
+            s.client.key(),
+            s.short_id(),
+            ago(s.meta.last_ts, now),
+            human_size(s.size),
+            one_line(&s.title(), 50)
+        );
+    }
+    println!("\n共 {} 个会话，{}。", old.len(), human_size(bytes));
+    if !args.flag("yes") {
+        println!("这只是预览。加 --yes 才会执行：每个会话先完整归档并核对，然后从原位置删除；之后可以在 teri 里恢复。");
+        return Ok(());
+    }
+    let (mut ok, mut bad) = (0, 0);
+    for s in old {
+        match ops::delete(s) {
+            Ok(()) => ok += 1,
+            Err(e) => {
+                bad += 1;
+                eprintln!("{} {}：{e}", s.client.key(), s.short_id());
+            }
+        }
+    }
+    println!(
+        "已归档并删除 {ok} 个{}",
+        if bad > 0 {
+            format!("，{bad} 个失败")
+        } else {
+            String::new()
+        }
+    );
+    Ok(())
+}
+
 fn ls() -> R<()> {
     let reg = Registry::load()?;
     if reg.projects.is_empty() {
@@ -180,7 +553,28 @@ fn sessions(args: &Args) -> R<()> {
     let all = scan();
     let g = group(&reg, &all);
     let now = now_ms();
+    let keys: std::collections::HashSet<String> = all.iter().map(|s| s.key()).collect();
+    let parent_key = |s: &Session| {
+        s.meta
+            .parent
+            .as_ref()
+            .map(|p| format!("{}:{p}", s.client.key()))
+            .filter(|k| keys.contains(k))
+    };
+    let mut order: Vec<(usize, bool)> = vec![];
     for &i in &g[pi] {
+        if parent_key(&all[i]).is_some() {
+            continue;
+        }
+        order.push((i, false));
+        let k = all[i].key();
+        let mut kids: Vec<usize> = (0..all.len())
+            .filter(|&j| parent_key(&all[j]).as_deref() == Some(k.as_str()))
+            .collect();
+        kids.sort_by_key(|&j| all[j].meta.first_ts);
+        order.extend(kids.into_iter().map(|j| (j, true)));
+    }
+    for (i, child) in order {
         let s = &all[i];
         let a = match s.arch {
             Arch::Current => "●",
@@ -201,7 +595,11 @@ fn sessions(args: &Args) -> R<()> {
             s.meta.msgs,
             ago(s.meta.last_ts, now),
             human_size(s.size),
-            one_line(&s.title(), 60)
+            if child {
+                format!("  ⑂ {}", one_line(s.meta.agent.as_deref().unwrap_or("subagent"), 56))
+            } else {
+                one_line(&s.title(), 60)
+            }
         );
     }
     Ok(())
@@ -241,6 +639,31 @@ fn ctx_cmd(args: &Args) -> R<()> {
 }
 
 fn pack_cmd(args: &Args) -> R<()> {
+    if args.pos.len() > 1 {
+        let all = scan();
+        let mut list = vec![];
+        for q in &args.pos {
+            let hits: Vec<&Session> = all.iter().filter(|s| s.meta.id.starts_with(q.as_str())).collect();
+            match hits.len() {
+                1 => list.push(hits[0].clone()),
+                0 => return Err(format!("没有找到会话 {q}")),
+                n => return Err(format!("{q} 匹配到 {n} 个会话，多给几位")),
+            }
+        }
+        let reg = Registry::load()?;
+        let project = reg
+            .find(&list[0].meta.cwd)
+            .map(|i| reg.projects[i].path.clone())
+            .unwrap_or_else(|| list[0].meta.cwd.clone());
+        let (text, path) = pack::build_merged(&list, &project, None)?;
+        eprintln!(
+            "合并 {} 个会话 · 约 {} token",
+            list.len(),
+            human_tokens(est_tokens(&text))
+        );
+        println!("{}", path.display());
+        return Ok(());
+    }
     let s = find_session(args)?;
     let lv = match args.opt("level").unwrap_or("1") {
         "2" => pack::Level::State,

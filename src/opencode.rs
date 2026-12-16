@@ -63,7 +63,12 @@ fn scan_inner() -> R<Vec<Session>> {
     let db = db_path();
     let mut out: HashMap<String, Session> = HashMap::new();
     let mut st = c
-        .prepare("select id, directory, coalesce(title,''), time_created, time_updated, model from session_v2 where parent_id is null")
+        .prepare(
+            "select id, directory, coalesce(title,''), time_created, time_updated, model, parent_id, agent, cost,
+                    coalesce(tokens_input,0) + coalesce(tokens_cache_write,0), coalesce(tokens_cache_read,0),
+                    coalesce(tokens_output,0) + coalesce(tokens_reasoning,0)
+             from session_v2",
+        )
         .ctx("query sessions")?;
     let rows = st
         .query_map([], |r| {
@@ -74,11 +79,15 @@ fn scan_inner() -> R<Vec<Session>> {
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<f64>>(8)?,
+                (r.get::<_, i64>(9)?, r.get::<_, i64>(10)?, r.get::<_, i64>(11)?),
             ))
         })
         .ctx("query sessions")?;
     for row in rows.flatten() {
-        let (id, dir, title, created, updated, model) = row;
+        let (id, dir, title, created, updated, model, parent, agent, cost, (ti, tc, to)) = row;
         let model = model
             .and_then(|m| serde_json::from_str::<Value>(&m).ok())
             .and_then(|v| v["id"].as_str().map(|s| s.to_string()));
@@ -89,6 +98,16 @@ fn scan_inner() -> R<Vec<Session>> {
             first_ts: created,
             last_ts: updated,
             model,
+            agent: parent
+                .as_ref()
+                .map(|_| agent.clone().unwrap_or_else(|| "subagent".into())),
+            parent,
+            cost: cost.filter(|c| *c > 0.0),
+            spent: crate::model::Spent {
+                input: ti.max(0) as u64,
+                cached: tc.max(0) as u64,
+                output: to.max(0) as u64,
+            },
             ..Default::default()
         };
         out.insert(
@@ -510,6 +529,43 @@ pub fn delete(id: &str) -> R<()> {
     if exists(id) {
         return Err("opencode 删除后会话仍在".into());
     }
+    Ok(())
+}
+
+/// Native fork through OpenCode's own API (`session.fork`): the new session keeps the
+/// first `turns` prompts. Returns the new session id.
+pub fn fork(id: &str, turns: usize) -> R<String> {
+    let c = open()?;
+    let before: Option<String> = c
+        .query_row(
+            "select id from session_message where session_id = ?1 and type = 'user' order by seq limit 1 offset ?2",
+            rusqlite::params![id, turns as i64],
+            |r| r.get(0),
+        )
+        .ok();
+    let dir: Option<String> = c
+        .query_row("select directory from session_v2 where id = ?1", [id], |r| r.get(0))
+        .ok();
+    let body = match &before {
+        Some(m) => json!({ "before": m }).to_string(),
+        None => "{}".into(),
+    };
+    let path = format!("/api/session/{id}/fork");
+    let out = run(&["api", "--standalone", "post", &path, "--data", &body], dir.as_deref())?;
+    let v: Value =
+        serde_json::from_str(out.trim()).map_err(|_| format!("opencode 返回的不是 JSON：{}", one_line(&out, 200)))?;
+    v["data"]["id"]
+        .as_str()
+        .or(v["id"].as_str())
+        .map(String::from)
+        .ok_or_else(|| format!("opencode 没有返回新会话 ID：{}", one_line(&out, 200)))
+}
+
+/// Rename through OpenCode's own API (`session.update`).
+pub fn rename(id: &str, title: &str) -> R<()> {
+    let path = format!("/api/session/{id}");
+    let body = json!({ "title": title }).to_string();
+    run(&["api", "--standalone", "patch", &path, "--data", &body], None)?;
     Ok(())
 }
 

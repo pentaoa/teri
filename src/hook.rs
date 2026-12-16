@@ -44,6 +44,13 @@ fn log(mut v: Value) {
 }
 
 fn session_of(c: Client, v: &Value) -> R<Session> {
+    if c == Client::OpenCode {
+        let id = v["session_id"].as_str().ok_or("钩子输入里没有 session_id")?;
+        return crate::opencode::scan()
+            .into_iter()
+            .find(|s| s.meta.id == id)
+            .ok_or_else(|| format!("OpenCode 里没有会话 {id}"));
+    }
     let p = v["transcript_path"].as_str().ok_or("钩子输入里没有 transcript_path")?;
     session_at(c, &expand(p))
 }
@@ -52,8 +59,10 @@ fn pre_compact(c: Client, v: &Value) -> R<()> {
     let trigger = v["trigger"].as_str().unwrap_or("");
     let extra = v["custom_instructions"].as_str().unwrap_or("").trim().to_string();
     let key = format!("{}:{}", c.key(), v["session_id"].as_str().unwrap_or(""));
-    // instructions first: if anything below fails, the client still gets them
-    if c == Client::Claude {
+    // instructions first: if anything below fails, the client still gets them.
+    // Claude reads PreCompact stdout as compaction instructions; teri's OpenCode plugin adds
+    // it to the summarizer's system prompt. Codex ignores it (it uses compact_prompt_file).
+    if c != Client::Codex {
         let mut out = pack::prompt();
         if !extra.is_empty() {
             out.push_str(&format!("\n用户这次额外要求：{extra}\n"));
@@ -62,6 +71,26 @@ fn pre_compact(c: Client, v: &Value) -> R<()> {
         if !pins.is_empty() {
             out.push_str("\n下面是用户钉住的内容，摘要里必须原样保留：\n\n");
             out.push_str(&pins::md(&pins, c.label()));
+        }
+        if c == Client::OpenCode {
+            // no SessionStart(compact) in OpenCode: carry the working state into the summary
+            if let Ok(s) = session_of(c, v) {
+                if let Ok(d) = context::load(&s) {
+                    let st = context::state(&d);
+                    if !st.todos.is_empty() || !st.files.is_empty() {
+                        out.push_str("\n摘要里请保留下面这些工作状态（teri 从工具调用里提取）：\n\n");
+                        let lean = context::State {
+                            goal: vec![],
+                            last_ask: None,
+                            todos: st.todos,
+                            files: st.files.into_iter().take(25).collect(),
+                            commands: vec![],
+                            errors: vec![],
+                        };
+                        out.push_str(&context::state_md(&lean, None));
+                    }
+                }
+            }
         }
         let out: String = out.chars().take(9_500).collect();
         print!("{out}");
@@ -131,4 +160,68 @@ fn session_start(c: Client, v: &Value) -> R<()> {
     print!("{out}");
     let _ = std::io::stdout().flush();
     Ok(())
+}
+
+/// `teri statusline`: Claude Code runs this with session JSON on stdin and shows the
+/// first line of stdout under the prompt. Uses the native `context_window` fields.
+pub fn statusline() -> R<()> {
+    let mut input = String::new();
+    let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
+    let v: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+    let cw = &v["context_window"];
+    let used = cw["total_input_tokens"].as_u64().unwrap_or(0);
+    let win = cw["context_window_size"].as_u64().unwrap_or(0);
+    // used_percentage is measured against the auto-compact point, which is what matters here
+    let pct = cw["used_percentage"]
+        .as_f64()
+        .map(|p| p.round() as u64)
+        .or_else(|| (win > 0).then(|| used * 100 / win))
+        .unwrap_or(0)
+        .min(100);
+    let warn: u64 = std::env::var("TERI_STATUSLINE_WARN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(80);
+    let compactions = v["transcript_path"]
+        .as_str()
+        .and_then(|p| std::fs::read(expand(p)).ok())
+        .map(|b| count(&b, b"\"subtype\":\"compact_boundary\""))
+        .unwrap_or(0);
+    let color = if pct >= warn {
+        "31"
+    } else if pct >= 60 {
+        "33"
+    } else {
+        "32"
+    };
+    let cells = 8usize;
+    let full = ((pct as usize * cells) + 50) / 100;
+    let bar: String = "▰".repeat(full.min(cells)) + &"▱".repeat(cells - full.min(cells));
+    let mut out = format!("\x1b[{color}m{bar} {pct}%\x1b[0m");
+    if win > 0 {
+        out.push_str(&format!(" \x1b[2m{}/{}\x1b[0m", human_tokens(used), human_tokens(win)));
+    }
+    if compactions > 0 {
+        out.push_str(&format!(" \x1b[35m⟳{compactions}\x1b[0m"));
+    }
+    if pct >= warn {
+        out.push_str(" \x1b[33m· 快到压缩点了：可以在 teri 里按 z 交接，或 p 钉住要保留的内容\x1b[0m");
+    }
+    println!("{out}");
+    Ok(())
+}
+
+fn count(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn counts() {
+        assert_eq!(
+            super::count(b"a\"compact_boundary\"b\"compact_boundary\"", b"\"compact_boundary\""),
+            2
+        );
+    }
 }

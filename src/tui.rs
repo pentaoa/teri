@@ -2,6 +2,7 @@
 //!   ↑↓ move · → go deeper (project → sessions → full text) · ← back
 //!   ⏎ action menu for the selected item · Esc back / close / quit
 use crate::context;
+use crate::marks::{self, Mark};
 use crate::model::*;
 use crate::ops::{self, ExportKind, Msg};
 use crate::pack::{self, Level, Pack, LEVELS};
@@ -18,7 +19,8 @@ use ratatui::widgets::{
     ScrollbarOrientation, ScrollbarState, Sparkline, Table, TableState,
 };
 use ratatui::{DefaultTerminal, Frame};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -263,6 +265,12 @@ enum Focus {
     Sessions,
 }
 
+#[derive(Clone)]
+enum InputKind {
+    Rename(String),
+    Note(String),
+}
+
 #[derive(Clone, Debug)]
 enum Act {
     Resume,
@@ -291,6 +299,20 @@ enum Act {
     ProjRemove,
     DoProjRemove,
     OpenPath(String),
+    Children,
+    ViewIdx(usize),
+    /// session key, turns to keep
+    DoFork(String, usize),
+    MergeMenu,
+    Merge(Option<Client>),
+    Star,
+    RenameAsk,
+    NoteAsk,
+    MemoryMenu,
+    BriefGen,
+    /// draft file to put into AGENTS.md
+    BriefWrite(String),
+    LinkClaude,
     Close,
 }
 
@@ -331,6 +353,22 @@ enum Modal {
         actions: Vec<Item>,
         sel: usize,
     },
+    /// one line of text input
+    Input {
+        title: String,
+        hint: String,
+        value: String,
+        kind: InputKind,
+    },
+    /// full-text search across the current project's sessions
+    Search {
+        query: String,
+        /// the query the shown hits belong to
+        ran: String,
+        hits: Vec<ops::Hit>,
+        sel: usize,
+        busy: bool,
+    },
     Help,
     Text {
         title: String,
@@ -350,11 +388,13 @@ struct PackView {
     level: usize,
     packs: [Option<Result<Pack, String>>; 3],
     loading: [bool; 3],
+    /// pack files the user edited in $EDITOR, per level
+    edited: [Option<PathBuf>; 3],
     scroll: usize,
     height: usize,
 }
 
-const POLICY_ROWS: usize = 10;
+const POLICY_ROWS: usize = 13;
 
 struct PolicyView {
     scopes: Vec<Scope>,
@@ -381,6 +421,8 @@ struct Viewer {
     height: usize,
     /// after re-rendering, jump to this fraction of the text
     anchor: Option<f64>,
+    /// after re-rendering, jump to this message
+    jump: Option<usize>,
 }
 
 impl Viewer {
@@ -401,6 +443,11 @@ enum Bg {
     Scanned(Vec<Session>, u64),
     Progress(String),
     Done(String, bool),
+    Searched(String, Vec<ops::Hit>),
+    /// project brief: project dir, result (who wrote it, text)
+    Brief(String, Result<(Client, String), String>),
+    /// merged pack: result, target client, project dir, how many sessions
+    Merged(Result<PathBuf, String>, Option<Client>, String, usize),
 }
 
 struct Toast {
@@ -431,6 +478,12 @@ pub struct App {
     quit: bool,
     tick: u64,
     auto_archived: bool,
+    /// parent session key → indices of its subagent / child sessions
+    children: HashMap<String, Vec<usize>>,
+    /// sessions marked with Space (for merged handoffs)
+    marked: HashSet<String>,
+    /// stars and notes
+    marks: HashMap<String, Mark>,
 }
 
 impl App {
@@ -474,6 +527,9 @@ impl App {
             quit: false,
             tick: 0,
             auto_archived: false,
+            children: HashMap::new(),
+            marked: HashSet::new(),
+            marks: marks::load(),
         }
     }
 
@@ -491,7 +547,25 @@ impl App {
         let keep_key = self.cur_session().map(|s| s.key());
         let f = self.filter.to_lowercase();
         let mut lists: Vec<Vec<usize>> = vec![vec![]; self.reg.projects.len()];
+        let keys: HashSet<String> = self.all.iter().map(|s| s.key()).collect();
+        let mut children: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, s) in self.all.iter().enumerate() {
+            if let Some(p) = &s.meta.parent {
+                let pk = format!("{}:{p}", s.client.key());
+                if keys.contains(&pk) {
+                    children.entry(pk).or_default().push(i);
+                }
+            }
+        }
+        for (i, s) in self.all.iter().enumerate() {
+            // children are reached from their parent's menu
+            if s.meta
+                .parent
+                .as_ref()
+                .is_some_and(|p| keys.contains(&format!("{}:{p}", s.client.key())))
+            {
+                continue;
+            }
             if s.meta.user_msgs == 0 && s.arch != Arch::Only {
                 continue;
             }
@@ -500,12 +574,15 @@ impl App {
             }
             let Some(pi) = self.reg.find(&s.meta.cwd) else { continue };
             if !f.is_empty() {
+                let mk = self.marks.get(&s.key());
                 let hay = format!(
-                    "{} {} {} {}",
+                    "{} {} {} {} {} {}",
                     s.meta.title,
                     s.meta.id,
                     s.client.key(),
-                    s.meta.model.clone().unwrap_or_default()
+                    s.meta.model.clone().unwrap_or_default(),
+                    if mk.is_some_and(|m| m.star) { "★" } else { "" },
+                    mk.map(|m| m.note.as_str()).unwrap_or("")
                 )
                 .to_lowercase();
                 if !f.split_whitespace().all(|w| hay.contains(w)) {
@@ -515,6 +592,7 @@ impl App {
             lists[pi].push(i);
         }
         self.lists = lists;
+        self.children = children;
         if let Some(pi) = self.pstate.selected() {
             if pi >= self.reg.projects.len() {
                 self.pstate.select(if self.reg.projects.is_empty() {
@@ -601,6 +679,77 @@ impl App {
                         }
                     }
                 }
+                Bg::Brief(project, r) => {
+                    self.busy = None;
+                    match r {
+                        Err(e) => self.say(format!("简报生成失败：{e}"), false),
+                        Ok((who, text)) => {
+                            let path = pack::packs_dir().join(format!("{}-brief.md", compact_stamp(now_ms())));
+                            let _ = mkdir_private(&pack::packs_dir());
+                            if let Err(e) = atomic_write(&path, text.as_bytes()) {
+                                return self.say(format!("保存草稿失败：{e}"), false);
+                            }
+                            let p = path.display().to_string();
+                            let mut lines = vec![
+                                format!("{} 写好了项目简报（{} 行），草稿：", who.label(), text.lines().count()),
+                                tilde(&p),
+                                String::new(),
+                            ];
+                            lines.extend(text.lines().take(12).map(|l| fit(l, 90)));
+                            if text.lines().count() > 12 {
+                                lines.push("…".into());
+                            }
+                            let _ = project;
+                            self.modals.push(Modal::Info {
+                                title: "项目简报".into(),
+                                lines,
+                                actions: vec![
+                                    item(
+                                        "✓",
+                                        "写进 AGENTS.md",
+                                        "teri 区块，其余内容不动，有备份",
+                                        Act::BriefWrite(p.clone()),
+                                    ),
+                                    item("≡", "用分页器看全文", "", Act::OpenPath(p)),
+                                    item("✕", "先不写", "", Act::Close),
+                                ],
+                                sel: 0,
+                            });
+                        }
+                    }
+                }
+                Bg::Searched(q, hs) => {
+                    self.busy = None;
+                    if let Some(Modal::Search {
+                        ran, hits, sel, busy, ..
+                    }) = self.modals.last_mut()
+                    {
+                        *ran = q;
+                        *hits = hs;
+                        *sel = 0;
+                        *busy = false;
+                    }
+                }
+                Bg::Merged(r, to, dir, n) => {
+                    self.busy = None;
+                    match (r, to) {
+                        (Err(e), _) => self.say(format!("合并失败：{e}"), false),
+                        (Ok(path), Some(to)) => {
+                            let from = to;
+                            let c = ops::handoff_cmd(from, to, &dir, &path);
+                            self.marked.clear();
+                            self.run_cmd(c, format!("teri › 合并 {n} 个会话，在 {} 新会话里继续", to.label()));
+                        }
+                        (Ok(path), None) => {
+                            self.marked.clear();
+                            self.info_with_open(
+                                "合并交接包",
+                                vec![format!("合并了 {n} 个会话"), tilde(&path.display().to_string())],
+                                path.display().to_string(),
+                            );
+                        }
+                    }
+                }
                 Bg::Done(t, ok) => {
                     self.busy = None;
                     if !t.is_empty() {
@@ -670,13 +819,21 @@ impl App {
 
     fn open_viewer(&mut self) {
         let Some(s) = self.cur_session().cloned() else { return };
-        match ops::messages(&s, false) {
+        self.open_viewer_for(s);
+    }
+
+    fn open_viewer_for(&mut self, s: Session) {
+        self.open_viewer_at(s, false, None);
+    }
+
+    fn open_viewer_at(&mut self, s: Session, tools: bool, jump: Option<usize>) {
+        match ops::messages(&s, tools) {
             Ok(msgs) => {
                 self.viewer = Some(Viewer {
                     sess: s.key(),
                     client: s.client,
                     title: s.title(),
-                    tools: false,
+                    tools,
                     msgs,
                     lines: vec![],
                     users: vec![],
@@ -686,6 +843,7 @@ impl App {
                     scroll: usize::MAX,
                     height: 20,
                     anchor: None,
+                    jump,
                 });
             }
             Err(e) => self.say(format!("读取失败：{e}"), false),
@@ -719,9 +877,24 @@ impl App {
                     Act::Resume,
                 )
             },
-            item("≡", "查看全文", "→ · p 钉住", Act::View),
+            item("≡", "查看全文", "→ · p 钉住 · f 分叉", Act::View),
             item("◔", "上下文分析", "构成、压缩记录、能省下的", Act::Analyze),
         ];
+        let starred = self.marks.get(&s.key()).is_some_and(|m| m.star);
+        if let Some(n) = self.children.get(&s.key()).map(|v| v.len()) {
+            items.push(item("⑂", format!("子代理会话（{n}）"), "只读查看", Act::Children));
+        }
+        if self.marked.len() >= 2 {
+            items.insert(
+                0,
+                item(
+                    "⧉",
+                    format!("合并已选的 {} 个会话…", self.marked.len()),
+                    "空格选择 · 合并成一个交接包",
+                    Act::MergeMenu,
+                ),
+            );
+        }
         // one handoff entry per other product, the default target first
         let mut targets: Vec<Client> = CLIENTS.into_iter().filter(|c| *c != s.client).collect();
         targets.sort_by_key(|c| *c != s.client.other());
@@ -754,6 +927,9 @@ impl App {
                 )
             },
             item("✎", "只生成压缩包", "L1 / L2 / L3", Act::PackOnly),
+            item("✐", "改名…", "写回客户端自己的标题", Act::RenameAsk),
+            item("★", if starred { "取消星标" } else { "加星标" }, "s", Act::Star),
+            item("✎", "备注…", "只存在 teri 里", Act::NoteAsk),
             item("⇩", "导出…", "Markdown / JSONL", Act::ExportMenu),
             Item {
                 enabled: others && s.client.can_copy(),
@@ -803,6 +979,7 @@ impl App {
                 Act::ProjAutoArchive,
             ),
             item("⚙", "压缩策略…", "三家的自动压缩、提示词、钩子", Act::Policy),
+            item("☰", "项目记忆…", "AGENTS.md / CLAUDE.md、项目简报", Act::MemoryMenu),
             item("✕", "移出管理名单", "不删除任何文件", Act::ProjRemove),
         ];
         self.modals.push(Modal::Menu {
@@ -863,12 +1040,219 @@ impl App {
             Act::Resume => {
                 let Some(s) = sess else { return };
                 self.modals.clear();
+                if let Err(e) = ops::prepare_resume(&s) {
+                    self.say(e, false);
+                    return;
+                }
                 let c = ops::resume_cmd(&s, &proj_dir);
                 self.run_cmd(c, format!("teri › {} 继续会话 {}", s.client.label(), s.short_id()));
             }
             Act::View => {
                 self.modals.clear();
                 self.open_viewer();
+            }
+            Act::Children => {
+                let Some(s) = sess else { return };
+                let mut kids = self.children.get(&s.key()).cloned().unwrap_or_default();
+                kids.sort_by_key(|&i| self.all[i].meta.first_ts);
+                let items = kids
+                    .into_iter()
+                    .map(|i| {
+                        let k = &self.all[i];
+                        let label = k.meta.agent.clone().unwrap_or_else(|| "subagent".into());
+                        item(
+                            "⑂",
+                            fit(&label, 44),
+                            format!("{} 条 · {}", k.meta.msgs, ago(k.meta.last_ts, now_ms())),
+                            Act::ViewIdx(i),
+                        )
+                    })
+                    .collect();
+                self.modals.push(Modal::Menu {
+                    title: format!("子代理 · {}", fit(&s.title(), 30)),
+                    items,
+                    sel: 0,
+                });
+            }
+            Act::DoFork(key, turns) => {
+                self.modals.clear();
+                let Some(s) = self.all.iter().find(|s| s.key() == key).cloned() else {
+                    return;
+                };
+                match ops::fork_at(&s, turns, &proj_dir) {
+                    Ok((c, what)) => {
+                        self.viewer = None;
+                        self.run_cmd(c, format!("teri › {} 会话 {}：{what}", s.client.label(), s.short_id()));
+                    }
+                    Err(e) => self.say(format!("分叉失败：{e}"), false),
+                }
+            }
+            Act::Star => {
+                let Some(s) = sess else { return };
+                match marks::update(&s.key(), |m| m.star = !m.star) {
+                    Ok(m) => {
+                        self.modals.clear();
+                        self.marks.insert(s.key(), m.clone());
+                        self.say(if m.star { "已加星标" } else { "已取消星标" }, true);
+                    }
+                    Err(e) => self.say(format!("保存失败：{e}"), false),
+                }
+            }
+            Act::RenameAsk => {
+                let Some(s) = sess else { return };
+                self.modals.clear();
+                self.modals.push(Modal::Input {
+                    title: "改名".into(),
+                    hint: format!("写回 {} 自己的标题记录，在它的会话列表里也能看到", s.client.label()),
+                    value: s.meta.title.clone(),
+                    kind: InputKind::Rename(s.key()),
+                });
+            }
+            Act::NoteAsk => {
+                let Some(s) = sess else { return };
+                self.modals.clear();
+                self.modals.push(Modal::Input {
+                    title: "备注".into(),
+                    hint: "只存在 teri 里（marks.json），显示在预览上方；清空即删除".into(),
+                    value: self.marks.get(&s.key()).map(|m| m.note.clone()).unwrap_or_default(),
+                    kind: InputKind::Note(s.key()),
+                });
+            }
+            Act::MemoryMenu => {
+                let st = crate::memory::status(&proj_dir);
+                let who = pack::summarizer(Client::Claude)
+                    .map(|c| c.label())
+                    .unwrap_or("（没找到 claude / codex）");
+                let lines = vec![
+                    format!(
+                        "AGENTS.md：{}（Codex、OpenCode 原生读取）",
+                        if st.agents.is_some() { "有" } else { "没有" }
+                    ),
+                    format!(
+                        "CLAUDE.md：{}（Claude Code 原生读取）",
+                        if st.claude.is_some() { "有" } else { "没有" }
+                    ),
+                    format!(
+                        "Claude 读到 AGENTS.md：{}",
+                        if st.linked { "是（@AGENTS.md）" } else { "否" }
+                    ),
+                    format!("teri 项目简报：{}", if st.brief { "已写入" } else { "没有" }),
+                ];
+                let actions = vec![
+                    item(
+                        "✎",
+                        format!("生成项目简报（{who}）"),
+                        "从最近 10 个会话提炼，先预览",
+                        Act::BriefGen,
+                    ),
+                    Item {
+                        enabled: st.agents.is_some() && !st.linked,
+                        ..item(
+                            "@",
+                            "让 CLAUDE.md 引用 AGENTS.md",
+                            if st.linked {
+                                "已引用"
+                            } else if st.agents.is_none() {
+                                "先要有 AGENTS.md"
+                            } else {
+                                "加一行 @AGENTS.md，三家读同一份"
+                            },
+                            Act::LinkClaude,
+                        )
+                    },
+                    item("✕", "关闭", "", Act::Close),
+                ];
+                self.modals.clear();
+                self.modals.push(Modal::Info {
+                    title: "项目记忆".into(),
+                    lines,
+                    actions,
+                    sel: 0,
+                });
+            }
+            Act::BriefGen => {
+                self.modals.clear();
+                self.busy = Some("正在提炼项目简报…".into());
+                let all = self.all.clone();
+                let dir = proj_dir.clone();
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = crate::memory::brief(&all, &dir);
+                    let _ = tx.send(Bg::Brief(dir, r));
+                });
+            }
+            Act::BriefWrite(draft) => {
+                self.modals.clear();
+                match std::fs::read_to_string(&draft)
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| crate::memory::write_brief(&proj_dir, &t))
+                {
+                    Ok(p) => {
+                        let linked = crate::memory::status(&proj_dir).linked;
+                        self.say(
+                            format!(
+                                "已写入 {}{}",
+                                tilde(&p.display().to_string()),
+                                if linked {
+                                    ""
+                                } else {
+                                    "；Claude 还要在「项目记忆」里引用 AGENTS.md"
+                                }
+                            ),
+                            true,
+                        );
+                    }
+                    Err(e) => self.say(format!("写入失败：{e}"), false),
+                }
+            }
+            Act::LinkClaude => {
+                self.modals.clear();
+                match crate::memory::link_claude(&proj_dir) {
+                    Ok(p) => self.say(
+                        format!("已在 {} 加上 @AGENTS.md", tilde(&p.display().to_string())),
+                        true,
+                    ),
+                    Err(e) => self.say(e, false),
+                }
+            }
+            Act::MergeMenu => {
+                let mut items = vec![item("✎", "只生成合并交接包", "", Act::Merge(None))];
+                for c in CLIENTS {
+                    items.push(item(
+                        "⇄",
+                        format!("在 {} 新会话里继续", c.label()),
+                        "",
+                        Act::Merge(Some(c)),
+                    ));
+                }
+                self.modals.push(Modal::Menu {
+                    title: format!("合并 {} 个会话", self.marked.len()),
+                    items,
+                    sel: 0,
+                });
+            }
+            Act::Merge(to) => {
+                self.modals.clear();
+                let list: Vec<Session> = self
+                    .all
+                    .iter()
+                    .filter(|s| self.marked.contains(&s.key()))
+                    .cloned()
+                    .collect();
+                let n = list.len();
+                self.busy = Some(format!("合并 {n} 个会话…"));
+                let tx = self.tx.clone();
+                let dir = proj_dir.clone();
+                std::thread::spawn(move || {
+                    let r = pack::build_merged(&list, &dir, to).map(|(_, p)| p);
+                    let _ = tx.send(Bg::Merged(r, to, dir, n));
+                });
+            }
+            Act::ViewIdx(i) => {
+                self.modals.clear();
+                if let Some(k) = self.all.get(i).cloned() {
+                    self.open_viewer_for(k);
+                }
             }
             Act::Continue(to) => self.open_pack(Some(to)),
             Act::PackOnly => self.open_pack(None),
@@ -1123,6 +1507,7 @@ impl App {
             level: 0,
             packs: [None, None, None],
             loading: [true, true, false],
+            edited: [None, None, None],
             scroll: 0,
             height: 20,
         })));
@@ -1135,7 +1520,7 @@ impl App {
         std::thread::spawn(move || match context::load(&s2) {
             Ok(d) => {
                 for lv in [Level::Brief, Level::State] {
-                    let r = pack::build_from(&s2, &pd, lv, &d);
+                    let r = pack::build_for(&s2, &pd, lv, &d, target);
                     let _ = tx.send(Bg::Pack(key.clone(), lv, r));
                 }
             }
@@ -1167,6 +1552,30 @@ impl App {
         });
     }
 
+    /// Write the current level to disk and open it in $EDITOR; Enter then uses the edited file.
+    fn pack_edit(&mut self) {
+        let Some(s) = self.cur_session().cloned() else { return };
+        let Some(Modal::Pack(pv)) = self.modals.last_mut() else {
+            return;
+        };
+        let i = pv.level;
+        let path = match (&pv.edited[i], &pv.packs[i]) {
+            (Some(p), _) => p.clone(),
+            (None, Some(Ok(p))) => match pack::write(&s, p) {
+                Ok(x) => x,
+                Err(e) => return self.say(format!("写入压缩包失败：{e}"), false),
+            },
+            _ => return self.say("这一级还没生成", false),
+        };
+        pv.edited[i] = Some(path.clone());
+        let ed = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| "vi".into());
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(format!("{ed} \"$1\"")).arg("sh").arg(&path);
+        self.run_cmd(c, String::new());
+    }
+
     fn pack_enter(&mut self) {
         let Some(Modal::Pack(pv)) = self.modals.last() else {
             return;
@@ -1192,17 +1601,20 @@ impl App {
             Some(Ok(p)) => p.clone(),
             _ => return,
         };
+        let edited = pv.edited[i].clone();
         let Some(s) = self.cur_session().cloned() else { return };
         let proj_dir = self.cur_project().map(|p| p.path.clone()).unwrap_or_else(|| ".".into());
         self.modals.clear();
-        let path = match pack::write(&s, &p) {
-            Ok(x) => x,
-            Err(e) => return self.say(format!("写入压缩包失败：{e}"), false),
+        let path = match edited {
+            Some(x) => x,
+            None => match pack::write(&s, &p) {
+                Ok(x) => x,
+                Err(e) => return self.say(format!("写入压缩包失败：{e}"), false),
+            },
         };
         match target {
             Some(to) => {
-                let prompt = ops::seed_prompt(s.client, to, &path, &p.text);
-                let c = ops::new_cmd(to, &proj_dir, Some(&prompt));
+                let c = ops::handoff_cmd(s.client, to, &proj_dir, &path);
                 let banner = format!(
                     "teri › 把 {} 会话 {} 压缩为 {}（{} token），在 {} 新会话里继续",
                     s.client.label(),
@@ -1294,7 +1706,11 @@ impl App {
                         pv.old = pv.new.clone();
                         pv.err = None;
                         let names: Vec<String> = files.iter().map(|f| tilde(&f.display().to_string())).collect();
-                        let mut msg = format!("已保存（{}），原文件已备份：{}", scope.label(), names.join("、"));
+                        let mut msg = format!(
+                            "已保存（{}）：{}；改动前的文件都有 .teri-bak 备份",
+                            scope.label(),
+                            names.join("、")
+                        );
                         if pv.new.codex_hooks {
                             msg.push_str("。Codex 钩子首次运行前要在 Codex 里用 /hooks 信任");
                         }
@@ -1387,6 +1803,22 @@ impl App {
             KeyCode::Char('e') if self.focus == Focus::Sessions => self.act(Act::ExportMenu),
             KeyCode::Char('c') if self.focus == Focus::Sessions => self.act(Act::Resume),
             KeyCode::Char('i') if self.focus == Focus::Sessions => self.act(Act::Analyze),
+            KeyCode::Char('s') if self.focus == Focus::Sessions => self.act(Act::Star),
+            KeyCode::Char('S') => self.modals.push(Modal::Search {
+                query: String::new(),
+                ran: String::new(),
+                hits: vec![],
+                sel: 0,
+                busy: false,
+            }),
+            KeyCode::Char(' ') if self.focus == Focus::Sessions => {
+                if let Some(k) = self.cur_session().map(|s| s.key()) {
+                    if !self.marked.remove(&k) {
+                        self.marked.insert(k);
+                    }
+                    self.move_sel(1, n_proj, n_sess);
+                }
+            }
             KeyCode::Char('z') if self.focus == Focus::Sessions => self.act(Act::PackOnly),
             KeyCode::Char('t') if self.focus == Focus::Sessions => {
                 if let Some(s) = self.cur_session() {
@@ -1444,6 +1876,101 @@ impl App {
                     }
                 }
             }
+            Modal::Input { value, kind, .. } => match k.code {
+                KeyCode::Esc => {
+                    self.modals.pop();
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                }
+                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => value.clear(),
+                KeyCode::Char(c) => value.push(c),
+                KeyCode::Enter => {
+                    let (v, kind) = (value.trim().to_string(), kind.clone());
+                    self.modals.pop();
+                    match kind {
+                        InputKind::Note(key) => match marks::update(&key, |m| m.note = v.clone()) {
+                            Ok(m) => {
+                                self.marks.insert(key, m);
+                                self.say(
+                                    if v.is_empty() {
+                                        "已删除备注"
+                                    } else {
+                                        "已保存备注"
+                                    },
+                                    true,
+                                );
+                            }
+                            Err(e) => self.say(format!("保存失败：{e}"), false),
+                        },
+                        InputKind::Rename(key) => {
+                            let Some(s) = self.all.iter().find(|s| s.key() == key).cloned() else {
+                                return;
+                            };
+                            match ops::rename(&s, &v) {
+                                Ok(()) => {
+                                    self.say(format!("已改名：{v}"), true);
+                                    self.rescan();
+                                }
+                                Err(e) => self.say(format!("改名失败：{e}"), false),
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Modal::Search {
+                query,
+                ran,
+                hits,
+                sel,
+                busy,
+            } => match k.code {
+                KeyCode::Esc => {
+                    self.modals.pop();
+                }
+                KeyCode::Up => *sel = sel.saturating_sub(1),
+                KeyCode::Down => *sel = (*sel + 1).min(hits.len().saturating_sub(1)),
+                KeyCode::Backspace => {
+                    query.pop();
+                }
+                KeyCode::Char(c) => query.push(c),
+                KeyCode::Enter => {
+                    if *busy {
+                        return;
+                    }
+                    if query.trim() == ran.trim() && !hits.is_empty() {
+                        let h = hits[*sel].clone();
+                        let Some(s) = self.all.iter().find(|s| s.key() == h.key).cloned() else {
+                            return;
+                        };
+                        self.modals.clear();
+                        self.open_viewer_at(s, true, Some(h.msg));
+                        return;
+                    }
+                    if query.trim().is_empty() {
+                        return;
+                    }
+                    *busy = true;
+                    let q = query.trim().to_string();
+                    let all = self.all.clone();
+                    let root = self.cur_project().map(|p| p.path.clone());
+                    let reg = self.reg.clone();
+                    let tx = self.tx.clone();
+                    self.busy = Some(format!("搜索「{q}」…"));
+                    std::thread::spawn(move || {
+                        let which: Vec<usize> = (0..all.len())
+                            .filter(|&i| {
+                                reg.find(&all[i].meta.cwd)
+                                    .is_some_and(|pi| root.as_ref().is_none_or(|r| *r == reg.projects[pi].path))
+                            })
+                            .collect();
+                        let hs = ops::search(&all, &which, &q, 200);
+                        let _ = tx.send(Bg::Searched(q, hs));
+                    });
+                }
+                _ => {}
+            },
             Modal::Pack(pv) => {
                 let page = pv.height.saturating_sub(2).max(1);
                 match k.code {
@@ -1468,6 +1995,7 @@ impl App {
                         self.modals.pop();
                     }
                     KeyCode::Enter => self.pack_enter(),
+                    KeyCode::Char('e') => self.pack_edit(),
                     _ => {}
                 }
             }
@@ -1591,6 +2119,38 @@ impl App {
                         Err(e) => self.say(format!("钉住失败：{e}"), false),
                     }
                 }
+            }
+            KeyCode::Char('f') => {
+                let i = v.current();
+                let turns = v.msgs[..=i.min(v.msgs.len().saturating_sub(1))]
+                    .iter()
+                    .filter(|m| m.is_user())
+                    .count();
+                let total = v.msgs.iter().filter(|m| m.is_user()).count();
+                if turns == 0 {
+                    return self.say("先移到第一条提问之后再分叉", false);
+                }
+                let key = v.sess.clone();
+                let client = v.client;
+                let how = if client == Client::OpenCode {
+                    "用 OpenCode 自己的 session.fork 分叉".to_string()
+                } else if turns >= total {
+                    format!("用 {} 自己的分叉命令（全部 {total} 轮）", client.label())
+                } else {
+                    "复制出一个只到这一轮的新会话（新 ID），原会话不动".to_string()
+                };
+                self.modals.push(Modal::Confirm {
+                    title: "从这里分叉".into(),
+                    body: vec![
+                        format!("新会话保留前 {turns} 轮提问（共 {total} 轮）以及它们之后的回复，"),
+                        "然后在新会话里继续。".into(),
+                        String::new(),
+                        how,
+                    ],
+                    yes: "分叉并继续".into(),
+                    act: Act::DoFork(key, turns),
+                    sel: 1,
+                });
             }
             KeyCode::Char('n') => {
                 let i = v.current() + 1;
@@ -1814,8 +2374,22 @@ impl App {
                 let dim = s.arch == Arch::Only;
                 let ts = Style::new().fg(if dim { MUTED } else { TEXT });
                 Row::new(vec![
-                    Cell::from(Line::from(vec![badge(s.client)])),
-                    Cell::from(Span::styled(s.title(), ts)),
+                    Cell::from(Line::from(if self.marked.contains(&s.key()) {
+                        vec![Span::styled("✓", Style::new().fg(GREEN).bold()), badge(s.client)]
+                    } else {
+                        vec![badge(s.client)]
+                    })),
+                    Cell::from({
+                        let mut sp = vec![];
+                        if self.marks.get(&s.key()).is_some_and(|m| m.star) {
+                            sp.push(Span::styled("★ ", Style::new().fg(YELLOW)));
+                        }
+                        sp.push(Span::styled(s.title(), ts));
+                        if let Some(n) = self.children.get(&s.key()).map(|v| v.len()) {
+                            sp.push(Span::styled(format!("  ⑂{n}"), Style::new().fg(MUTED)));
+                        }
+                        Line::from(sp)
+                    }),
                     Cell::from(
                         Line::from(Span::styled(format!("{}", s.meta.msgs), Style::new().fg(ACCENT)))
                             .alignment(Alignment::Right),
@@ -1936,6 +2510,24 @@ impl App {
         let inner = block.inner(a);
         f.render_widget(block, a);
         let msgs = self.preview.as_ref().map(|p| p.2.clone()).unwrap_or_default();
+        let note = self
+            .marks
+            .get(&s.key())
+            .map(|m| m.note.clone())
+            .filter(|n| !n.is_empty());
+        let inner = if let Some(n) = note {
+            let [top, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(" ✎ ", Style::new().fg(YELLOW)),
+                    Span::styled(fit(&n, top.width as usize - 4), Style::new().fg(YELLOW)),
+                ])),
+                top,
+            );
+            rest
+        } else {
+            inner
+        };
         let (lines, _, _) = msg_lines(s.client, &msgs, inner.width as usize, 12, &HashSet::new());
         let h = inner.height as usize;
         let start = lines.len().saturating_sub(h + 1);
@@ -1974,7 +2566,9 @@ impl App {
         }
         v.height = inner.height as usize;
         let max = v.lines.len().saturating_sub(v.height);
-        if let Some(frac) = v.anchor.take() {
+        if let Some(i) = v.jump.take() {
+            v.scroll = v.starts.get(i).copied().unwrap_or(0);
+        } else if let Some(frac) = v.anchor.take() {
             v.scroll = if frac >= 1.0 {
                 max
             } else {
@@ -2038,7 +2632,15 @@ impl App {
         let keys: Vec<(&str, &str)> = if let Some(m) = self.modals.last() {
             match m {
                 Modal::Confirm { .. } => vec![("←→", "选择"), ("⏎", "确定"), ("Esc", "取消")],
-                Modal::Pack(_) => vec![("←→", "级别"), ("↑↓", "滚动"), ("⏎", "生成 / 使用"), ("Esc", "取消")],
+                Modal::Input { .. } => vec![("⏎", "保存"), ("Esc", "取消")],
+                Modal::Search { .. } => vec![("⏎", "搜索 / 打开"), ("↑↓", "选择"), ("Esc", "关闭")],
+                Modal::Pack(_) => vec![
+                    ("←→", "级别"),
+                    ("↑↓", "滚动"),
+                    ("e", "编辑"),
+                    ("⏎", "生成 / 使用"),
+                    ("Esc", "取消"),
+                ],
                 Modal::Policy(_) => vec![("↑↓", "选择"), ("←→", "修改"), ("⏎", "保存"), ("Esc", "放弃")],
                 Modal::Text { .. } => vec![("↑↓", "滚动"), ("PgUp/PgDn", "翻页"), ("Esc", "关闭")],
                 _ => vec![("↑↓", "选择"), ("⏎/→", "确定"), ("Esc/←", "返回")],
@@ -2050,6 +2652,7 @@ impl App {
                 ("PgUp/PgDn", "翻页"),
                 ("t", "工具调用"),
                 ("p", "钉住"),
+                ("f", "从这里分叉"),
                 ("n/N", "下/上一条"),
                 ("⏎", "操作"),
                 ("Esc", "返回"),
@@ -2167,7 +2770,15 @@ fn policy_cycle(pv: &mut PolicyView, dir: i32) {
         1 => p.claude_auto = cycle(&[None, Some(true), Some(false)], &p.claude_auto, dir),
         2 => p.claude_pct = cycle(&PCTS, &p.claude_pct, dir),
         3 => p.claude_hooks = !p.claude_hooks,
-        4 => {
+        4 => p.claude_status = !p.claude_status,
+        5 => {
+            let mut opts = vec![None, Some(30), Some(90), Some(180), Some(365), Some(3650)];
+            if !opts.contains(&p.claude_keep_days) {
+                opts.push(p.claude_keep_days);
+            }
+            p.claude_keep_days = cycle(&opts, &p.claude_keep_days, dir);
+        }
+        6 => {
             let w = pv.codex_window;
             let mut opts: Vec<Option<u64>> = vec![None];
             opts.extend([50u64, 60, 70, 80, 90].iter().map(|x| Some(w * x / 100)));
@@ -2176,16 +2787,17 @@ fn policy_cycle(pv: &mut PolicyView, dir: i32) {
             }
             p.codex_limit = cycle(&opts, &p.codex_limit, dir);
         }
-        5 => p.codex_prompt = !p.codex_prompt,
-        6 => p.codex_hooks = !p.codex_hooks,
-        7 => p.opencode_auto = cycle(&[None, Some(true), Some(false)], &p.opencode_auto, dir),
-        8 => {
+        7 => p.codex_prompt = !p.codex_prompt,
+        8 => p.codex_hooks = !p.codex_hooks,
+        9 => p.opencode_auto = cycle(&[None, Some(true), Some(false)], &p.opencode_auto, dir),
+        10 => {
             let mut opts = PCTS.to_vec();
             if !opts.contains(&p.opencode_pct) {
                 opts.push(p.opencode_pct);
             }
             p.opencode_pct = cycle(&opts, &p.opencode_pct, dir);
         }
+        11 => p.opencode_plugin = !p.opencode_plugin,
         _ => {}
     }
 }
@@ -2227,6 +2839,31 @@ fn policy_rows(pv: &PolicyView) -> Vec<(String, String, String, bool)> {
             o.claude_hooks != n.claude_hooks,
         ),
         (
+            "Claude 状态栏".into(),
+            if n.claude_status {
+                "teri".into()
+            } else if n.claude_status_other {
+                "其他".into()
+            } else {
+                "不使用".into()
+            },
+            if n.claude_status_other && n.claude_status {
+                "会替换现有的 statusLine（有备份）".into()
+            } else {
+                "水位、压缩次数、快满时提醒".into()
+            },
+            o.claude_status != n.claude_status,
+        ),
+        (
+            "Claude 会话保留".into(),
+            match n.claude_keep_days {
+                None => "默认".into(),
+                Some(d) => format!("{d} 天"),
+            },
+            "cleanupPeriodDays；默认 30 天后 Claude 自己删掉".into(),
+            o.claude_keep_days != n.claude_keep_days,
+        ),
+        (
             "Codex 触发阈值".into(),
             codex(n.codex_limit),
             format!("窗口 {}", human_tokens(pv.codex_window)),
@@ -2255,6 +2892,12 @@ fn policy_rows(pv: &PolicyView) -> Vec<(String, String, String, bool)> {
             pct_label(n.opencode_pct),
             "写成 compaction.buffer".into(),
             o.opencode_pct != n.opencode_pct,
+        ),
+        (
+            "OpenCode 压缩插件".into(),
+            on(n.opencode_plugin, "已安装", "未安装"),
+            "原生 compaction 钩子：快照 + 统一提示词 + 钉住内容".into(),
+            o.opencode_plugin != n.opencode_plugin,
         ),
         (
             "编辑统一压缩提示词".into(),
@@ -2331,6 +2974,15 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
         if p.native_summary {
             l.push(Span::styled("  · 用了原生压缩摘要", Style::new().fg(MAGENTA)));
         }
+        if let Some(t) = pv.edited[pv.level]
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+        {
+            l.push(Span::styled(
+                format!("  · 已手动修改（约 {} token）", human_tokens(est_tokens(&t))),
+                Style::new().fg(YELLOW),
+            ));
+        }
         if p.redactions > 0 {
             l.push(Span::styled(
                 format!("  · 已遮盖 {} 处密钥", p.redactions),
@@ -2349,7 +3001,11 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
     let text: Vec<String> = if pv.loading[pv.level] {
         vec![String::new(), "生成中…".into()]
     } else {
+        let edited = pv.edited[pv.level]
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok());
         match &pv.packs[pv.level] {
+            Some(Ok(_)) if edited.is_some() => wrap(edited.as_deref().unwrap_or(""), w.saturating_sub(1)),
             Some(Ok(p)) => wrap(&p.text, w.saturating_sub(1)),
             Some(Err(e)) => {
                 let mut v = vec![String::new(), format!("生成失败：{e}")];
@@ -2441,7 +3097,7 @@ fn draw_policy(f: &mut Frame, pv: &PolicyView, area: Rect) {
             ),
             Span::styled(hint.clone(), Style::new().fg(MUTED).bg(bg)),
         ]));
-        if i == 0 || i == 3 || i == 6 || i == 8 {
+        if i == 0 || i == 5 || i == 8 || i == 11 {
             out.push(Line::default());
         }
     }
@@ -2580,6 +3236,97 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
         }
         Modal::Pack(pv) => draw_pack(f, pv, area),
         Modal::Policy(pv) => draw_policy(f, pv, area),
+        Modal::Input { title, hint, value, .. } => {
+            let w = (str_width(hint).max(str_width(value) + 4).max(50) + 6) as u16;
+            let r = centered(area, w, 6);
+            f.render_widget(Clear, r);
+            let b = modal_block(title);
+            let inner = b.inner(r);
+            f.render_widget(b, r);
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(vec![
+                        Span::styled(" › ", Style::new().fg(ACCENT)),
+                        Span::styled(value.clone(), Style::new().fg(TEXT).bold()),
+                        Span::styled("▏", Style::new().fg(YELLOW)),
+                    ]),
+                    Line::default(),
+                    Line::styled(format!(" {hint}"), Style::new().fg(MUTED)),
+                    Line::styled(" ⏎ 保存 · Esc 取消 · Ctrl+U 清空", Style::new().fg(MUTED)),
+                ]),
+                inner,
+            );
+        }
+        Modal::Search {
+            query,
+            ran,
+            hits,
+            sel,
+            busy,
+        } => {
+            let r = big_rect(area);
+            f.render_widget(Clear, r);
+            let b = modal_block("全文搜索 · 本项目所有会话（含工具输出）");
+            let inner = b.inner(r).inner(Margin {
+                vertical: 0,
+                horizontal: 1,
+            });
+            f.render_widget(b, r);
+            let w = inner.width as usize;
+            let mut out = vec![
+                Line::from(vec![
+                    Span::styled(" 搜索 ", Style::new().fg(MUTED)),
+                    Span::styled(query.clone(), Style::new().fg(TEXT).bold()),
+                    Span::styled("▏", Style::new().fg(YELLOW)),
+                ]),
+                Line::styled(
+                    if *busy {
+                        " 搜索中…".to_string()
+                    } else if ran.is_empty() {
+                        " 输入关键词，⏎ 搜索".to_string()
+                    } else if hits.is_empty() {
+                        format!(" 没有找到「{ran}」")
+                    } else if query.trim() != ran.trim() {
+                        " ⏎ 重新搜索".to_string()
+                    } else {
+                        format!(" 「{ran}」{} 条 · ↑↓ 选择 · ⏎ 打开原文", hits.len())
+                    },
+                    Style::new().fg(MUTED),
+                ),
+                Line::default(),
+            ];
+            let room = (inner.height as usize).saturating_sub(3) / 2;
+            let top = sel.saturating_sub(room.saturating_sub(1));
+            for (i, h) in hits.iter().enumerate().skip(top).take(room) {
+                let on = i == *sel;
+                let bg = if on { BG_SEL } else { Color::Reset };
+                let who = match (h.kind.as_str(), h.role.as_str()) {
+                    ("message", "user") => "你",
+                    ("message", _) => "答",
+                    ("tool_call", _) => "调用",
+                    ("tool_result", _) => "输出",
+                    _ => "其他",
+                };
+                out.push(Line::from(vec![
+                    Span::styled(if on { "▌" } else { " " }, Style::new().fg(ACCENT).bg(bg)),
+                    badge(h.client),
+                    Span::styled(
+                        format!(
+                            " {}  {}  {}",
+                            fit(&h.title, 40),
+                            h.ts.map(|t| ago(t, now_ms())).unwrap_or_default(),
+                            who
+                        ),
+                        Style::new().fg(MUTED).bg(bg),
+                    ),
+                ]));
+                out.push(Line::styled(
+                    format!("    {}", fit(&h.snippet, w.saturating_sub(5))),
+                    Style::new().fg(if on { Color::White } else { TEXT }).bg(bg),
+                ));
+            }
+            f.render_widget(Paragraph::new(out), inner);
+        }
         Modal::Menu { title, items, sel } => {
             let w = items
                 .iter()
@@ -2601,7 +3348,14 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
             actions,
             sel,
         } => {
-            let w = lines.iter().map(|l| str_width(l)).max().unwrap_or(20).max(36) + 4;
+            let w = lines
+                .iter()
+                .map(|l| str_width(l))
+                .chain(actions.iter().map(|i| str_width(&i.label) + str_width(&i.hint) + 6))
+                .max()
+                .unwrap_or(20)
+                .max(36)
+                + 4;
             let h = lines.len() + actions.len() + 3;
             let r = centered(area, w as u16 + 2, h as u16 + 1);
             f.render_widget(Clear, r);
@@ -2666,6 +3420,10 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
                 ("z", "生成压缩包（L1 / L2 / L3）"),
                 ("i", "上下文分析"),
                 ("p", "全文里：钉住当前消息，压缩时必定保留"),
+                ("f", "全文里：从当前这一轮分叉出新会话"),
+                ("S", "全文搜索本项目所有会话"),
+                ("s", "加 / 取消星标（搜索 ★ 只看星标）"),
+                ("空格", "会话列表里多选，再从菜单合并交接"),
                 ("e", "导出"),
                 ("a", "立即归档"),
                 ("d", "删除（先归档）"),

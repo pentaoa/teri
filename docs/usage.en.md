@@ -49,7 +49,7 @@ When a session has grown too long, or you want to continue in the other product:
 
 | Menu item | Result |
 | --- | --- |
-| Compress and continue in Claude / Codex / OpenCode | A new session in another product, with the handoff pack as its first message; one entry per other product |
+| Compress and continue in Claude / Codex / OpenCode | A new session in another product, which starts from the handoff pack; one entry per other product |
 | Compress and start a new session in the same product | Same product; the new session carries only the compressed context |
 | Pack only | Writes the file without starting a session. You can open it in your pager |
 
@@ -92,6 +92,9 @@ Project menu → "Compaction policy…". The first row picks the scope: this pro
 | Codex shared prompt | `experimental_compact_prompt_file`, pointing at teri's prompt file |
 | Codex compaction hooks | `PreCompact`, `SessionStart(compact)` in `hooks.json`; approve them once with `/hooks` in Codex |
 | OpenCode auto-compaction / trigger | `compaction.auto`, `compaction.buffer` |
+| OpenCode compaction plugin | `.opencode/plugins/teri.js`: archives and checkpoints in the native `compaction` hook, and hands the shared prompt, pins and working state to the summarizer |
+| Claude status line | `statusLine` runs `teri statusline` |
+| Claude transcript retention | `cleanupPeriodDays` |
 
 Project scope writes `.claude/settings.local.json`, `.codex/config.toml`, `.codex/hooks.json` and `opencode.json`; global scope writes each client's user config. Before each write teri copies the file to `<name>.teri-bak-<time>`. It changes only the keys it manages and keeps your other settings and your own hooks. teri leaves OpenCode `.jsonc` files alone.
 
@@ -103,6 +106,47 @@ What the hooks do:
 Each run is logged in `~/.local/share/teri/events.jsonl`. A failing hook never blocks compaction.
 
 The last row, "Edit the shared compaction prompt", opens `~/.local/share/teri/compact-prompt.md` in `$EDITOR`.
+
+## Fork, merge, edit before hand-off
+
+- **Fork**: move to a turn in the reader and press `f`. The new session keeps everything up to that turn; the original is untouched. OpenCode uses its own `session.fork`; at the last turn Claude uses `claude --resume <id> --fork-session` and Codex `codex fork <id>`; mid-way, teri writes a truncated copy with a new id and resumes it natively. CLI: `teri fork <id> --turn N`.
+- **Merge**: mark two or more sessions with Space and press Enter; "Merge the n marked sessions…" is at the top of the menu. Each session's goal, changes, command results and last turns go into one pack, which you can just save or start a new session with. CLI: `teri pack <id> <id>...`.
+- **Edit before hand-off**: press `e` in the pack preview to open the current level in `$EDITOR`; after you save and quit, Enter uses the edited version.
+- **Budget**: a pack takes at most 15% of the receiving product's window (`TERI_PACK_PCT`).
+- Pack text never goes on the command line: Claude reads it with its native `--append-system-prompt-file`; Codex and OpenCode are given the path and read it themselves.
+
+## Subagent sessions
+
+Claude subagents (`<session>/subagents/`), Codex sub-threads and auto-review (guardian) sessions, and OpenCode child sessions hang under their parent: ⑂n after the title counts them, and "Subagent sessions" in the menu opens each one read-only. `teri sessions` lists them indented under the parent.
+
+Codex compresses older sessions to `.jsonl.zst` and keeps sessions archived with `codex archive` in `~/.codex/archived_sessions/`; teri reads both. Resuming a session Codex archived runs `codex unarchive` first.
+
+## Search, rename, stars and notes
+
+- `S`: search the conversation, tool calls and output of every session in the project; Enter jumps to the message. CLI: `teri grep <words>` (`--all` for every project).
+- Rename: "Rename…" in the menu writes each client's own title (Claude's `custom-title` record, as `/rename` does; Codex's `session_index.jsonl`; OpenCode's `session.update`), so the client's own list shows it too. CLI: `teri rename <id> <title>`.
+- Star: `s`. Filter the list with `/` and `★` to see starred sessions.
+- Note: "Note…" in the menu; shown above the preview. Stars and notes live only in teri's `marks.json`.
+
+## Status line
+
+Set "Claude status line" to teri in the compaction policy panel and Claude Code shows `▰▰▰▱▱▱▱▱ 42% 84k/200k ⟳2` at the bottom: the share is measured against Claude's own auto-compaction point, ⟳ counts compactions so far, and past 80% (`TERI_STATUSLINE_WARN`) it suggests handing off or pinning what must survive. An existing status line is replaced, with a backup.
+
+## Project memory
+
+Project menu → "Project memory…":
+
+- Shows `AGENTS.md` (read natively by Codex and OpenCode) and `CLAUDE.md` (read natively by Claude Code), and whether Claude can see AGENTS.md.
+- "Generate a project brief": your own claude / codex distills what the project is, conventions, common commands, key decisions and pitfalls from the last 10 sessions. You see a preview first; on confirmation it goes into a `<!-- teri:brief -->` block in `AGENTS.md`. Nothing outside the block changes, and the file is backed up first.
+- "Make CLAUDE.md import AGENTS.md": adds `@AGENTS.md` (Claude's native import) to `CLAUDE.md`, so all three read the same file.
+
+CLI: `teri memory [--link]`, `teri brief [--write]`.
+
+## Usage and cleanup
+
+- `teri stats [dir] [--all] [--days N]`: per client, sessions (subagents included), messages, input / cached / output tokens, the cost OpenCode records, the last 14 days and the most expensive sessions. Tokens come from each client's own records; Claude and Codex don't record cost and teri doesn't estimate it.
+- `teri prune --days N [--all]`: lists sessions untouched for N days; with `--yes` each is archived in full, checked, then deleted from its original place. You can still restore it from teri.
+- Claude deletes old transcripts after 30 days by default. "Claude transcript retention" in the policy panel sets `cleanupPeriodDays`.
 
 ## Export
 
@@ -155,6 +199,13 @@ teri archive [--all]    archive sessions with new content (--quiet prints nothin
 teri ctx <session-id>   context analysis and compaction history (an id prefix is enough)
 teri pack <session-id> [--level 1|2|3]   build a pack and print its path
 teri slim <session-id>  make a slimmed copy and print the new session file
+teri fork <session-id> [--turn N]   fork
+teri rename <session-id> <title>    rename
+teri grep <words>       full-text search
+teri stats              usage stats
+teri prune --days N     clean up old sessions (--yes to act)
+teri memory / brief     project memory
+teri statusline         Claude status line
 teri --version
 ```
 

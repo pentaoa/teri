@@ -2,6 +2,38 @@
 
 All notable changes to teri. 中文在前，English follows each section.
 
+## v0.4.0
+
+### 中文
+
+原则：能用各家原生的就用原生的，teri 只补它们没有的。
+
+- 读到了之前漏掉的会话：Codex 压缩的 `.jsonl.zst` 和 `codex archive` 归档的会话（继续前先 `codex unarchive`）；Claude 子代理、Codex 子线程和自动审批会话、OpenCode 子会话，挂在父会话下面（⑂n）。
+- 交接包不再经过命令行参数：Claude 用原生的 `--append-system-prompt-file`，Codex / OpenCode 收到文件路径自己读。
+- 分叉（全文里按 `f` / `teri fork`）：OpenCode 用 `session.fork`，最后一轮用 `claude --fork-session` / `codex fork`，中途分叉写截断副本。
+- 多会话合并交接（空格多选 / `teri pack <ID> <ID>...`）；交接前用 `$EDITOR` 修改（压缩预览里按 `e`）；交接包按目标产品窗口封顶（`TERI_PACK_PCT`）。
+- OpenCode 压缩插件：原生 `compaction` 钩子里归档、留检查点，并把统一提示词、钉住内容和工作状态交给摘要模型。
+- `teri statusline`：Claude 状态栏显示水位和压缩次数，快到压缩点时提醒；压缩策略面板可一键安装，也可设置 Claude 的 `cleanupPeriodDays`。
+- 全文搜索（`S` / `teri grep`）、改名写回各家自己的标题（`teri rename`）、星标（`s`）和备注。
+- `teri stats`：各客户端的会话、消息、token（含子代理）和 OpenCode 记录的费用；`teri prune --days N`：归档后清理旧会话。
+- 项目记忆：从最近的会话提炼项目简报写进 `AGENTS.md` 的 teri 区块，并在 `CLAUDE.md` 加 `@AGENTS.md`，三家读同一份（`teri brief` / `teri memory`）。
+- 新环境变量：`TERI_PACK_PCT`、`TERI_STATUSLINE_WARN`。
+
+### English
+
+Rule: use each client's native mechanism wherever one exists; teri only fills the gaps.
+
+- Sessions that were missing: Codex `.jsonl.zst` files and sessions archived with `codex archive` (resuming runs `codex unarchive` first); Claude subagents, Codex sub-threads and auto-review sessions, and OpenCode child sessions now hang under their parent (⑂n).
+- Pack text no longer goes on the command line: Claude reads it with its native `--append-system-prompt-file`; Codex / OpenCode read the file themselves.
+- Fork (`f` in the reader / `teri fork`): OpenCode `session.fork`; at the last turn `claude --fork-session` / `codex fork`; mid-way, a truncated copy.
+- Merged hand-offs (mark with Space / `teri pack <id> <id>...`), editing a pack in `$EDITOR` before hand-off (`e` in the preview), and packs capped by the receiving product's window (`TERI_PACK_PCT`).
+- OpenCode compaction plugin: archives and checkpoints in the native `compaction` hook and hands the shared prompt, pins and working state to the summarizer.
+- `teri statusline`: context gauge and compaction count in Claude's status line, with a nudge near the compaction point; installable from the policy panel, which can also set Claude's `cleanupPeriodDays`.
+- Full-text search (`S` / `teri grep`), renames written to each client's own title (`teri rename`), stars (`s`) and notes.
+- `teri stats`: sessions, messages, tokens (subagents included) and OpenCode's recorded cost per client; `teri prune --days N`: archive, then clean up old sessions.
+- Project memory: a brief distilled from recent sessions goes into a teri block in `AGENTS.md`, and `CLAUDE.md` gets `@AGENTS.md`, so all three read the same file (`teri brief` / `teri memory`).
+- New environment variables: `TERI_PACK_PCT`, `TERI_STATUSLINE_WARN`.
+
 ## v0.3.0
 
 ### 中文

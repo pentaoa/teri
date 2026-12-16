@@ -89,7 +89,7 @@ pub struct Project {
     pub added: i64,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Registry {
     pub projects: Vec<Project>,
     #[serde(default = "yes")]
@@ -194,6 +194,39 @@ pub struct Meta {
     /// native compactions so far
     #[serde(default)]
     pub compactions: u32,
+    /// parent session id for subagent / child sessions
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// what kind of child this is (agent type, "guardian", …)
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// tokens spent over the whole session, as the client recorded them
+    #[serde(default)]
+    pub spent: Spent,
+    /// cost the client itself recorded (OpenCode only)
+    #[serde(default)]
+    pub cost: Option<f64>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Default, Debug, PartialEq)]
+pub struct Spent {
+    /// uncached input
+    pub input: u64,
+    /// input read from cache
+    pub cached: u64,
+    /// output (including reasoning)
+    pub output: u64,
+}
+
+impl Spent {
+    pub fn total(&self) -> u64 {
+        self.input + self.cached + self.output
+    }
+    pub fn add(&mut self, o: &Spent) {
+        self.input += o.input;
+        self.cached += o.cached;
+        self.output += o.output;
+    }
 }
 
 impl Meta {
@@ -244,6 +277,14 @@ impl Session {
             one_line(&self.meta.title, 200)
         }
     }
+    /// Codex keeps sessions archived with `codex archive` under `archived_sessions/`.
+    pub fn native_archived(&self) -> bool {
+        self.client == Client::Codex
+            && self
+                .path
+                .as_ref()
+                .is_some_and(|p| p.components().any(|c| c.as_os_str() == "archived_sessions"))
+    }
     /// Open the session's JSONL, from the native file or from the archive.
     pub fn reader(&self) -> R<Box<dyn BufRead>> {
         if self.client == Client::OpenCode && self.path.is_some() {
@@ -251,20 +292,26 @@ impl Session {
             return Ok(Box::new(io::Cursor::new(data)));
         }
         if let Some(p) = &self.path {
-            if let Ok(f) = fs::File::open(p) {
-                return Ok(Box::new(BufReader::with_capacity(1 << 16, f)));
+            if let Ok(r) = open_native(p) {
+                return Ok(r);
             }
         }
         let a = archive_file(self.client, &self.meta.id);
         let f = fs::File::open(&a).ctx(format!("打开归档 {}", a.display()))?;
-        Ok(Box::new(BufReader::with_capacity(1 << 16, GzDecoder::new(f))))
+        let mut r = BufReader::with_capacity(1 << 16, GzDecoder::new(f));
+        if is_zstd(r.fill_buf().ctx("读取归档")?) {
+            let mut raw = Vec::new();
+            r.read_to_end(&mut raw).ctx("解压归档")?;
+            return Ok(Box::new(io::Cursor::new(unzstd(&raw)?)));
+        }
+        Ok(Box::new(r))
     }
     /// Only the last `bytes` of the native file (fast preview); falls back to the whole archive.
     pub fn tail_reader(&self, bytes: u64) -> R<Box<dyn BufRead>> {
         if self.client == Client::OpenCode {
             return self.reader();
         }
-        if let Some(p) = &self.path {
+        if let Some(p) = self.path.as_ref().filter(|p| !is_zst_path(p)) {
             if let Ok(mut f) = fs::File::open(p) {
                 let len = f.metadata().map(|m| m.len()).unwrap_or(0);
                 if len > bytes {
@@ -281,6 +328,41 @@ impl Session {
     }
 }
 
+fn is_zst_path(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e == "zst")
+}
+
+fn is_zstd(b: &[u8]) -> bool {
+    b.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+}
+
+/// Decode every zstd frame in `raw` (Codex compresses older rollouts as `.jsonl.zst`).
+pub fn unzstd(raw: &[u8]) -> R<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len() * 6);
+    let mut src = raw;
+    while is_zstd(src) {
+        let mut d = ruzstd::decoding::StreamingDecoder::new(&mut src).map_err(|e| format!("zstd: {e}"))?;
+        d.read_to_end(&mut out).ctx("zstd")?;
+    }
+    Ok(out)
+}
+
+/// A native session file as plain JSONL, decompressing `.zst` files in memory.
+pub fn open_native(p: &Path) -> R<Box<dyn BufRead>> {
+    if is_zst_path(p) {
+        let raw = fs::read(p).ctx(format!("open {}", p.display()))?;
+        return Ok(Box::new(io::Cursor::new(unzstd(&raw)?)));
+    }
+    if p.parent().and_then(|d| d.file_name()).is_some_and(|n| n == "subagents") {
+        // a Claude subagent transcript is all "sidechain"; read it as a main conversation
+        let raw = fs::read(p).ctx(format!("open {}", p.display()))?;
+        let s = String::from_utf8_lossy(&raw).replace("\"isSidechain\":true", "\"isSidechain\":false");
+        return Ok(Box::new(io::Cursor::new(s.into_bytes())));
+    }
+    let f = fs::File::open(p).ctx(format!("open {}", p.display()))?;
+    Ok(Box::new(BufReader::with_capacity(1 << 16, f)))
+}
+
 #[derive(Serialize, Deserialize)]
 struct CacheEnt {
     client: Client,
@@ -294,7 +376,7 @@ struct Cache {
     v: u32,
     files: HashMap<String, CacheEnt>,
 }
-const CACHE_V: u32 = 3;
+const CACHE_V: u32 = 5;
 
 fn cache_path() -> PathBuf {
     data_dir().join("index-cache.json")
@@ -315,8 +397,22 @@ fn list_native() -> Vec<(Client, PathBuf)> {
             if let Ok(rd2) = fs::read_dir(d.path()) {
                 for f in rd2.flatten() {
                     let p = f.path();
-                    if p.extension().is_some_and(|e| e == "jsonl") && f.file_type().is_ok_and(|t| t.is_file()) {
-                        out.push((Client::Claude, p));
+                    match f.file_type() {
+                        Ok(t) if t.is_file() && p.extension().is_some_and(|e| e == "jsonl") => {
+                            out.push((Client::Claude, p))
+                        }
+                        // <session>/subagents/agent-*.jsonl
+                        Ok(t) if t.is_dir() => {
+                            if let Ok(rd3) = fs::read_dir(p.join("subagents")) {
+                                for g in rd3.flatten() {
+                                    let q = g.path();
+                                    if q.extension().is_some_and(|e| e == "jsonl") {
+                                        out.push((Client::Claude, q));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -334,7 +430,7 @@ fn list_native() -> Vec<(Client, PathBuf)> {
                     Ok(t) if t.is_file() => {
                         let n = e.file_name();
                         let n = n.to_string_lossy();
-                        if n.starts_with("rollout-") && n.ends_with(".jsonl") {
+                        if n.starts_with("rollout-") && (n.ends_with(".jsonl") || n.ends_with(".jsonl.zst")) {
                             out.push((Client::Codex, p));
                         }
                     }
@@ -344,6 +440,7 @@ fn list_native() -> Vec<(Client, PathBuf)> {
         }
     }
     walk(&codex_home().join("sessions"), &mut out, 0);
+    walk(&codex_home().join("archived_sessions"), &mut out, 3);
     out
 }
 
@@ -441,6 +538,14 @@ pub fn scan() -> Vec<Session> {
         }
     }
     let mut sessions: Vec<Session> = out.into_iter().flatten().collect();
+    // Codex keeps thread names in session_index.jsonl, which changes without touching the
+    // rollout file, so apply the latest names on every scan
+    let names = codex_titles();
+    for s in sessions.iter_mut().filter(|s| s.client == Client::Codex) {
+        if let Some(n) = names.get(&s.meta.id).filter(|n| !n.trim().is_empty()) {
+            s.meta.title = n.clone();
+        }
+    }
     // refresh the cache with exactly what exists now
     let mut nc = Cache {
         v: CACHE_V,
@@ -589,17 +694,36 @@ const META_LIM: Limits = Limits {
 };
 
 pub fn read_meta(c: Client, p: &Path, titles: &HashMap<String, String>) -> R<Meta> {
-    let f = fs::File::open(p).ctx("open")?;
-    let r = BufReader::with_capacity(1 << 16, f);
-    read_meta_from(c, p, r, titles)
+    read_meta_from(c, p, open_native(p)?, titles)
 }
 
 fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<String, String>) -> R<Meta> {
     let mut m = Meta::default();
+    let claude_sub = c == Client::Claude && p.parent().and_then(|d| d.file_name()).is_some_and(|n| n == "subagents");
+    if claude_sub {
+        // the parent session id is the folder above subagents/
+        m.parent = p
+            .parent()
+            .and_then(|d| d.parent())
+            .and_then(|d| d.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        let side = p.with_extension("meta.json");
+        let v: Value = fs::read(&side)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let kind = v["agentType"].as_str().unwrap_or("subagent");
+        m.agent = Some(match v["description"].as_str() {
+            Some(d) if !d.is_empty() => format!("{kind} · {d}"),
+            _ => kind.to_string(),
+        });
+    }
     let mut first_user = String::new();
     let mut ai_title = String::new();
     let mut custom_title = String::new();
     let mut days: HashMap<i64, u32> = HashMap::new();
+    // Claude writes one line per content block with the same message id and usage
+    let mut last_msg_id = String::new();
     let mut buf = Vec::with_capacity(1 << 16);
     let bump_ts = |m: &mut Meta, ts: i64| {
         if m.first_ts == 0 || ts < m.first_ts {
@@ -649,6 +773,16 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                             let u = &v["message"]["usage"];
                             if u.is_object() {
                                 m.set_ctx(crate::context::claude_usage(u));
+                                let mid = v["message"]["id"].as_str().unwrap_or("");
+                                if mid.is_empty() || mid != last_msg_id {
+                                    last_msg_id = mid.to_string();
+                                    let g = |k: &str| u[k].as_u64().unwrap_or(0);
+                                    m.spent.add(&Spent {
+                                        input: g("input_tokens") + g("cache_creation_input_tokens"),
+                                        cached: g("cache_read_input_tokens"),
+                                        output: g("output_tokens"),
+                                    });
+                                }
                             }
                         }
                         match pp.kind.as_str() {
@@ -718,6 +852,30 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                         m.id = pl["id"].as_str().unwrap_or("").into();
                         m.cwd = pl["cwd"].as_str().unwrap_or("").into();
                         m.branch = pl["git"]["branch"].as_str().map(|s| s.to_string());
+                        m.parent = pl["parent_thread_id"]
+                            .as_str()
+                            .or_else(|| pl["source"]["subagent"]["thread_spawn"]["parent_thread_id"].as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(String::from);
+                        let sa = &pl["source"]["subagent"];
+                        if !sa.is_null() {
+                            m.agent = Some(if let Some(o) = sa["other"].as_str() {
+                                if o == "guardian" {
+                                    "guardian · 自动审批".into()
+                                } else {
+                                    o.to_string()
+                                }
+                            } else {
+                                let ts = &sa["thread_spawn"];
+                                ts["agent_role"]
+                                    .as_str()
+                                    .or(ts["agent_nickname"].as_str())
+                                    .or(pl["agent_role"].as_str())
+                                    .or(pl["agent_nickname"].as_str())
+                                    .unwrap_or("subagent")
+                                    .to_string()
+                            });
+                        }
                     } else if let Some(md) = pl["model"].as_str() {
                         m.model = Some(md.into());
                     }
@@ -745,6 +903,16 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                         m.set_ctx(tot);
                         if let Some(w) = info["model_context_window"].as_u64() {
                             m.window = Some(w);
+                        }
+                        let t = &info["total_token_usage"];
+                        if t.is_object() {
+                            let g = |k: &str| t[k].as_u64().unwrap_or(0);
+                            let cached = g("cached_input_tokens");
+                            m.spent = Spent {
+                                input: g("input_tokens").saturating_sub(cached),
+                                cached,
+                                output: g("output_tokens"),
+                            };
                         }
                     }
                     "message" => {

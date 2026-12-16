@@ -6,7 +6,7 @@
 //! |----------|----------------------------------|--------------------------------|
 //! | Claude   | <proj>/.claude/settings.local.json | ~/.claude/settings.json      |
 //! | Codex    | <proj>/.codex/config.toml (+hooks.json), trusted projects only | ~/.codex/config.toml |
-//! | OpenCode | <proj>/opencode.json             | ~/.config/opencode/opencode.json |
+//! | OpenCode | <proj>/opencode.json (+.opencode/plugins/teri.js) | ~/.config/opencode/opencode.json |
 use crate::model::*;
 use crate::util::*;
 use serde_json::{json, Map, Value};
@@ -43,6 +43,14 @@ pub struct Policy {
     pub opencode_pct: Option<u8>,
     pub claude_hooks: bool,
     pub codex_hooks: bool,
+    /// `statusLine` runs `teri statusline`
+    pub claude_status: bool,
+    /// another status line is configured (switching teri on replaces it, with a backup)
+    pub claude_status_other: bool,
+    /// `cleanupPeriodDays`: how long Claude keeps transcripts (default 30)
+    pub claude_keep_days: Option<u32>,
+    /// OpenCode plugin with a native `compaction` hook that calls `teri hook`
+    pub opencode_plugin: bool,
 }
 
 fn xdg_config() -> PathBuf {
@@ -68,6 +76,12 @@ pub fn codex_hooks_file(s: &Scope) -> PathBuf {
     match s {
         Scope::Project(p) => Path::new(p).join(".codex").join("hooks.json"),
         Scope::Global => codex_home().join("hooks.json"),
+    }
+}
+pub fn opencode_plugin_file(s: &Scope) -> PathBuf {
+    match s {
+        Scope::Project(p) => Path::new(p).join(".opencode").join("plugins").join("teri.js"),
+        Scope::Global => xdg_config().join("opencode").join("plugins").join("teri.js"),
     }
 }
 pub fn opencode_file(s: &Scope) -> PathBuf {
@@ -101,7 +115,7 @@ fn read_toml(p: &Path) -> R<toml_edit::DocumentMut> {
 }
 
 /// Write `data` to `p`, backing up the old file and keeping its permissions.
-fn save(p: &Path, data: &[u8]) -> R<()> {
+pub fn save(p: &Path, data: &[u8]) -> R<()> {
     let old = fs::read(p).ok();
     if old.as_deref() == Some(data) {
         return Ok(());
@@ -133,14 +147,66 @@ fn save_obj(p: &Path, m: Map<String, Value>) -> R<()> {
 
 // ---------------------------------------------------------------- hooks
 
-/// The command line a hook runs: this very binary.
-pub fn hook_cmd(event: &str, c: Client) -> String {
-    let exe = std::env::current_exe()
+fn exe() -> String {
+    std::env::current_exe()
         .ok()
         .and_then(|p| fs::canonicalize(p).ok())
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "teri".into());
-    format!("'{}' hook {event} --client {}", exe.replace('\'', "'\\''"), c.key())
+        .unwrap_or_else(|| "teri".into())
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The command line a hook runs: this very binary.
+pub fn hook_cmd(event: &str, c: Client) -> String {
+    format!("{} hook {event} --client {}", sh_quote(&exe()), c.key())
+}
+
+pub fn statusline_cmd() -> String {
+    format!("{} statusline", sh_quote(&exe()))
+}
+
+fn is_teri_status(v: &Value) -> bool {
+    v["command"]
+        .as_str()
+        .is_some_and(|c| c.contains("teri") && c.ends_with(" statusline"))
+}
+
+const PLUGIN_MARK: &str = "// teri: OpenCode compaction plugin";
+
+/// OpenCode plugin using the native `compaction` hook: it runs `teri hook pre-compact`
+/// (archive + L2 checkpoint) and adds what teri prints (shared prompt, pins, working
+/// state) to the summarizer's system prompt.
+fn plugin_js() -> String {
+    let exe = serde_json::to_string(&exe()).unwrap_or_else(|_| "\"teri\"".into());
+    format!(
+        r#"{PLUGIN_MARK} (installed by teri; remove it from teri's compaction policy panel)
+import {{ execFileSync }} from "node:child_process"
+
+const TERI = {exe}
+
+export default {{
+  id: "teri",
+  async setup(ctx) {{
+    await ctx.session.hook("compaction", async (event) => {{
+      try {{
+        const out = execFileSync(TERI, ["hook", "pre-compact", "--client", "opencode"], {{
+          input: JSON.stringify({{ session_id: event.sessionID, cwd: ctx.location?.directory }}),
+          encoding: "utf8",
+          timeout: 60000,
+          maxBuffer: 1 << 20,
+        }})
+        if (out.trim() && Array.isArray(event.system)) event.system.push({{ type: "text", text: out }})
+      }} catch (e) {{
+        // never block compaction
+      }}
+    }})
+  }},
+}}
+"#
+    )
 }
 
 fn is_teri_hook(h: &Value) -> bool {
@@ -218,6 +284,16 @@ pub fn read(scope: &Scope) -> R<Policy> {
         })
         .and_then(|s| s.trim().parse().ok());
     p.claude_hooks = has_teri_hooks(&cl);
+    match cl.get("statusLine") {
+        Some(v) if is_teri_status(v) => p.claude_status = true,
+        Some(v) if !v.is_null() => p.claude_status_other = true,
+        _ => {}
+    }
+    p.claude_keep_days = cl
+        .get("cleanupPeriodDays")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(u32::MAX as u64) as u32);
+    p.opencode_plugin = fs::read_to_string(opencode_plugin_file(scope)).is_ok_and(|t| t.starts_with(PLUGIN_MARK));
     let cx = read_toml(&codex_file(scope))?;
     p.codex_limit = cx
         .get("model_auto_compact_token_limit")
@@ -242,7 +318,12 @@ pub fn read(scope: &Scope) -> R<Policy> {
 /// Apply only what changed between `old` and `new`. Returns the files written.
 pub fn write(scope: &Scope, old: &Policy, new: &Policy) -> R<Vec<PathBuf>> {
     let mut wrote = vec![];
-    if old.claude_auto != new.claude_auto || old.claude_pct != new.claude_pct || old.claude_hooks != new.claude_hooks {
+    if old.claude_auto != new.claude_auto
+        || old.claude_pct != new.claude_pct
+        || old.claude_hooks != new.claude_hooks
+        || old.claude_status != new.claude_status
+        || old.claude_keep_days != new.claude_keep_days
+    {
         let f = claude_file(scope);
         let mut m = read_obj(&f)?;
         match new.claude_auto {
@@ -274,6 +355,24 @@ pub fn write(scope: &Scope, old: &Policy, new: &Policy) -> R<Vec<PathBuf>> {
         if old.claude_hooks != new.claude_hooks {
             set_hooks(&mut m, Client::Claude, new.claude_hooks);
         }
+        if old.claude_status != new.claude_status {
+            if new.claude_status {
+                m.insert(
+                    "statusLine".into(),
+                    json!({"type": "command", "command": statusline_cmd(), "padding": 0}),
+                );
+            } else if m.get("statusLine").is_some_and(is_teri_status) {
+                m.remove("statusLine");
+            }
+        }
+        match new.claude_keep_days {
+            Some(d) => {
+                m.insert("cleanupPeriodDays".into(), json!(d.max(1)));
+            }
+            None => {
+                m.remove("cleanupPeriodDays");
+            }
+        }
         save_obj(&f, m)?;
         wrote.push(f);
     }
@@ -300,6 +399,22 @@ pub fn write(scope: &Scope, old: &Policy, new: &Policy) -> R<Vec<PathBuf>> {
         let mut m = read_obj(&f)?;
         set_hooks(&mut m, Client::Codex, new.codex_hooks);
         save_obj(&f, m)?;
+        wrote.push(f);
+    }
+    if old.opencode_plugin != new.opencode_plugin {
+        let f = opencode_plugin_file(scope);
+        if new.opencode_plugin {
+            let _ = crate::pack::prompt();
+            if let Some(d) = f.parent() {
+                fs::create_dir_all(d).ctx(format!("创建 {}", d.display()))?;
+            }
+            if f.exists() && !fs::read_to_string(&f).is_ok_and(|t| t.starts_with(PLUGIN_MARK)) {
+                return Err(format!("{} 已存在且不是 teri 写的，没有覆盖", f.display()));
+            }
+            save(&f, plugin_js().as_bytes())?;
+        } else if fs::read_to_string(&f).is_ok_and(|t| t.starts_with(PLUGIN_MARK)) {
+            fs::remove_file(&f).ctx(format!("删除 {}", f.display()))?;
+        }
         wrote.push(f);
     }
     if old.opencode_auto != new.opencode_auto || old.opencode_pct != new.opencode_pct {
@@ -379,6 +494,9 @@ mod tests {
             codex_limit: Some(180_000),
             opencode_auto: Some(true),
             opencode_pct: Some(80),
+            claude_status: true,
+            claude_keep_days: Some(365),
+            opencode_plugin: true,
             ..old.clone()
         };
         write(&s, &old, &new).unwrap();
@@ -387,6 +505,8 @@ mod tests {
         assert!(toml.starts_with("# mine\nmodel = \"x\"\n"));
         let oc: Value = serde_json::from_str(&fs::read_to_string(dir.join("opencode.json")).unwrap()).unwrap();
         assert_eq!(oc["compaction"]["buffer"], "20%");
+        let js = fs::read_to_string(dir.join(".opencode/plugins/teri.js")).unwrap();
+        assert!(js.contains("ctx.session.hook(\"compaction\"") && js.contains("pre-compact"));
         assert!(fs::read_dir(dir.join(".codex")).unwrap().any(|e| e
             .unwrap()
             .file_name()

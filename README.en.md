@@ -84,7 +84,7 @@ Run `teri --version` to see the installed version.
 
 ## Context management
 
-Since 0.3, teri treats context as a first-class thing: you can see it, compress it well, and manage all three clients' native compaction from one place.
+Since 0.3, teri treats context as a first-class thing: you can see it, compress it well, and manage all three clients' native compaction from one place. The rule is **native first**: settings go into each client's own config, hooks use each client's own hook system, and forking, renaming and hand-offs go through each client's own commands and APIs. teri only fills in what the clients don't offer.
 
 | Feature | What it does |
 | --- | --- |
@@ -97,6 +97,13 @@ Since 0.3, teri treats context as a first-class thing: you can see it, compress 
 | **Compaction policy** | Project menu → "Compaction policy…": set auto-compaction on/off and its trigger point for all three clients, per project or globally. teri always backs a config file up before writing it |
 | **One compaction prompt** | One prompt (`~/.local/share/teri/compact-prompt.md`) feeds L3 summaries, the Claude compaction hook, and Codex's `experimental_compact_prompt_file` |
 | **Compaction hooks** | Installs `PreCompact` / `SessionStart(compact)` hooks. Before compaction teri archives the session in full and writes an L2 checkpoint; Claude writes its summary following the shared prompt; afterwards pins, todos and changed files are put back into context |
+| **OpenCode compaction plugin** | Installs `.opencode/plugins/teri.js`, which uses OpenCode's native `compaction` hook: archive and checkpoint first, then hand the shared prompt, pins and working state to OpenCode's summarizer |
+| **Claude status line** | `teri statusline` plugs into Claude's native `statusLine`: context gauge, compaction count, and a nudge near the compaction point (`TERI_STATUSLINE_WARN`, default 80%) |
+| **Budget for the target window** | A pack is capped at a share of the receiving product's window (default 15%, `TERI_PACK_PCT`) |
+| **Edit before hand-off** | Press <kbd>e</kbd> in the pack preview to open the current level in `$EDITOR`; Enter then uses your edited version |
+| **Fork from any turn** | Press <kbd>f</kbd> in the reader to fork a new session that keeps everything up to that turn. OpenCode uses its own `session.fork`; at the last turn Claude uses `--fork-session` and Codex `codex fork`; mid-way, teri writes a truncated copy |
+| **Merge sessions into one hand-off** | Press <kbd>Space</kbd> to mark sessions, then "Merge the marked sessions" in the menu: each session's structured state and last turns go into one pack |
+| **No pack text on the command line** | Packs no longer show up in `ps`: Claude gets the file through its native `--append-system-prompt-file`; Codex and OpenCode are given the path and read it themselves |
 
 <details>
 <summary>Compaction settings across clients</summary>
@@ -107,10 +114,25 @@ Since 0.3, teri treats context as a first-class thing: you can see it, compress 
 | Global | `~/.claude/settings.json` | `~/.codex/config.toml`, `~/.codex/hooks.json` | `~/.config/opencode/opencode.json` |
 | Auto-compaction switch | `autoCompactEnabled` | — | `compaction.auto` |
 | Trigger point | `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` (under `env`) | `model_auto_compact_token_limit` | `compaction.buffer` |
-| Compaction prompt | `PreCompact` hook output | `experimental_compact_prompt_file` | Not offered |
-| Compaction hooks | `PreCompact`, `SessionStart` | `PreCompact`, `SessionStart` (approve once with `/hooks` in Codex) | Not yet |
+| Compaction prompt | `PreCompact` hook output | `experimental_compact_prompt_file` | Added to the summarizer's system prompt by the plugin's `compaction` hook |
+| Compaction hooks | `PreCompact`, `SessionStart` | `PreCompact`, `SessionStart` (approve once with `/hooks` in Codex) | `.opencode/plugins/teri.js` (global: `~/.config/opencode/plugins/`) |
+| Transcript retention | `cleanupPeriodDays` (deleted after 30 days by default) | — | — |
+| Status line | `statusLine` → `teri statusline` | Codex has its own | — |
 
 </details>
+
+## Sessions and projects
+
+| Feature | What it does |
+| --- | --- |
+| **Subagent sessions** | Claude `subagents/`, Codex sub-threads and auto-review (guardian) sessions, and OpenCode child sessions hang under their parent (⑂n in the list, browsable from the menu) instead of cluttering the list |
+| **Compressed and archived Codex sessions** | Reads the `.jsonl.zst` files Codex compresses and sessions archived with `codex archive`; resuming runs `codex unarchive` first |
+| **Full-text search** | Press <kbd>S</kbd> to search the conversation, tool calls and output of every session in the project; Enter jumps to the message. CLI: `teri grep` |
+| **Rename** | Writes each client's own title: Claude's `custom-title` record (what `/rename` writes), Codex's `session_index.jsonl`, OpenCode's `session.update` |
+| **Stars and notes** | <kbd>s</kbd> stars a session; notes come from the menu. Both live in teri only. Filter the list by `★` to see starred sessions |
+| **Usage stats** | `teri stats`: sessions, messages, input / cached / output tokens per client (subagents included), the cost OpenCode records, the last 14 days, and the most expensive sessions |
+| **Cleanup** | `teri prune --days N`: sessions untouched for N days are archived in full, checked, then deleted from their original place. Preview by default |
+| **Project memory** | Project menu → "Project memory…": your own claude / codex distills a project brief from recent sessions; after a preview it goes into a teri block in `AGENTS.md` (read natively by Codex and OpenCode). One more step adds `@AGENTS.md` to `CLAUDE.md`, so all three read the same file |
 
 <details>
 <summary>Session actions in detail</summary>
@@ -118,11 +140,14 @@ Since 0.3, teri treats context as a first-class thing: you can see it, compress 
 | Action | What it does |
 | --- | --- |
 | **Resume this session** | Native resume with `claude --resume <id>`, `codex resume <id>` or `opencode --session <id>`, started in the session's original working directory |
-| **Compress and continue in the other product** | Builds a handoff pack and opens a new session in another product (one entry per product) with the pack as its first message |
+| **Compress and continue in the other product** | Builds a handoff pack and opens a new session in another product (one entry per product) which starts from the pack |
 | **Compress and start a new session in the same product** | For when the context has grown too long: the new session carries only the compressed context |
 | **Context analysis** | See "Context management" above |
 | **Slim and continue** | Makes a slimmed copy and resumes it; the original is untouched |
 | **Pack only** | L1, L2 or L3, written to `~/.local/share/teri/packs/`. You can open it right away in your pager |
+| **Rename / star / note** | See "Sessions and projects" above |
+| **Subagent sessions** | Shown when the session has any; read-only |
+| **Merge the marked sessions** | Shown when two or more sessions are marked with Space |
 | **Export** | Markdown (conversation only), Markdown (with tool calls and output), raw JSONL (for OpenCode, JSON that `opencode session import` accepts), or the handoff pack. Secrets are masked first |
 | **Copy / move to another project** | Rewrites the project paths inside the session and gives it a new session id, so you can resume it natively from the target directory. Move is copy, then archive and delete the original. Not available for OpenCode sessions yet |
 | **Archive now / restore from archive** | gzip archive with a SHA-256 record. Restore checks the hash and never overwrites a file that is already there. OpenCode sessions are restored with `opencode session import` |
@@ -137,7 +162,7 @@ What goes into a **handoff pack**:
 - Tool output is dropped. Each tool call becomes one line; for Codex calls wrapped in `exec_command`, only the command itself is kept.
 - API keys, tokens, private key blocks and JWTs are replaced with `[REDACTED:kind]`.
 
-A pack up to 96 KB is sent inline as the first message of the new session. A larger pack is passed by its file path.
+Pack text never goes on the command line (so it never shows up in `ps`): Claude reads it through its native `--append-system-prompt-file`; Codex and OpenCode are given the file path and read it themselves.
 
 <p align="center">
   <img src="assets/teri-reader.png" alt="teri reader view" width="100%">
@@ -162,6 +187,8 @@ The arrow keys, <kbd>Enter</kbd> and <kbd>Esc</kbd> are enough for everything. L
 | Reader | ← → | Previous / next prompt |
 | Reader | t or Tab | Show or hide tool calls and output without losing your place |
 | Reader | p | Pin or unpin the message marked ▸; n / N jump to the next / previous message |
+| Reader | f | Fork a new session from the turn marked ▸ |
+| Pack preview | e | Edit the current level in `$EDITOR`; Enter uses the edited version |
 | Pack preview | ← → / ↑ ↓ / Enter | Switch L1 / L2 / L3 / scroll / use it (L3 is generated first if needed) |
 | Compaction policy | ↑ ↓ / ← → / Enter | Choose / change / save |
 | Anywhere | Esc | Close a menu, leave the reader, clear the search; quits at the top level |
@@ -176,6 +203,9 @@ The arrow keys, <kbd>Enter</kbd> and <kbd>Esc</kbd> are enough for everything. L
 | Sessions | t | Compress and continue in another product |
 | Sessions | z | Build a pack (L1 / L2 / L3) |
 | Sessions | i | Context analysis |
+| Sessions | Space | Mark (for a merged hand-off) |
+| Sessions | s | Star / unstar |
+| Anywhere | S | Full-text search across the project's sessions |
 | Sessions | e | Export |
 | Sessions | a | Archive now |
 | Sessions | d or Delete | Delete (archives first) |
@@ -201,7 +231,16 @@ The arrow keys, <kbd>Enter</kbd> and <kbd>Esc</kbd> are enough for everything. L
 | `teri archive [--all] [--quiet]` | Archive sessions with new content in the current project, or in all projects. For append-only logs only the new part is compressed |
 | `teri ctx <session-id>` | Context analysis: usage, make-up, largest items, possible savings, compaction history |
 | `teri pack <session-id> [--level 1\|2\|3]` | Build a pack and print its path |
+| `teri pack <id> <id>...` | Merge several sessions into one pack |
 | `teri slim <session-id>` | Make a slimmed copy and print the new session file |
+| `teri fork <session-id> [--turn N]` | Fork keeping the first N turns (default: all) and print the command that opens it |
+| `teri rename <session-id> <title>` | Rename, written to the client's own title record |
+| `teri grep <words> [--all]` | Full-text search |
+| `teri stats [dir] [--all] [--days N]` | Usage stats |
+| `teri prune --days N [--all] [--yes]` | Clean up sessions untouched for N days (archived first; preview without `--yes`) |
+| `teri memory [--link]` | Project memory files; `--link` adds `@AGENTS.md` to CLAUDE.md |
+| `teri brief [--write]` | Distill a project brief; `--write` puts it in AGENTS.md's teri block |
+| `teri statusline` | Claude status line (reads Claude's JSON on stdin) |
 | `teri hook <event> --client <c>` | Entry point for the compaction hooks (teri installs these; you rarely run it by hand) |
 
 ```bash
@@ -209,6 +248,9 @@ teri ls
 teri sessions ~/projects/web-app
 teri ctx 3f2a91c0
 teri pack 3f2a91c0 --level 2
+teri grep "connection refused"
+teri stats --all --days 30
+teri prune --days 90          # see what would go first
 # archive every hour
 0 * * * * $HOME/.cargo/bin/teri archive --all --quiet
 ```
@@ -223,6 +265,7 @@ teri pack 3f2a91c0 --level 2
 | `~/.local/share/teri/packs/` | Handoff packs (`*-l1.md` / `-l2.md` / `-l3.md`), including checkpoints left by the compaction hooks |
 | `~/.local/share/teri/compact-prompt.md` | The shared compaction prompt. Written with defaults on first use; edit it freely |
 | `~/.local/share/teri/pins.json` | Pinned messages |
+| `~/.local/share/teri/marks.json` | Stars and notes |
 | `~/.local/share/teri/summaries/` | L3 summary cache, per session and size |
 | `~/.local/share/teri/events.jsonl` | Compaction hook log (time, session, trigger, context before, checkpoint path, errors) |
 | `~/teri-exports/<project>/` | Exports |
@@ -236,12 +279,14 @@ teri pack 3f2a91c0 --level 2
 | `CLAUDE_CONFIG_DIR` / `CODEX_HOME` | Same meaning as in Claude Code and Codex; teri reads sessions from there |
 | `TERI_SUMMARIZER` | Which client writes L3 summaries: `claude` or `codex`. By default the session's own client is preferred |
 | `TERI_CLAUDE_WINDOW` / `TERI_CODEX_WINDOW` / `TERI_OPENCODE_WINDOW` | Override the context window used by the gauge, e.g. `200k`, `1m`. By default Codex uses the value it records; for the others teri infers it from usage (over 200k means 1M) |
+| `TERI_PACK_PCT` | Largest share of the receiving product's window a pack may take, default 15 |
+| `TERI_STATUSLINE_WARN` | Status line warning threshold in percent, default 80 |
 
 If an original file gets shorter or is rewritten, teri renames the older archive and keeps it. If an original file disappears, its session is still listed, marked ◌, and you can read, export or restore it.
 
 ## How it works
 
-teri has no daemon and no async runtime. At startup, a background thread lists `~/.claude/projects/*/*.jsonl` and `~/.codex/sessions/**/rollout-*.jsonl`. Files missing from the cache, or whose size or modification time changed, are read line by line. teri first checks the line's `type` field, so it parses only message and tool-call lines and skips large items such as encrypted reasoning. Several files are processed in parallel. The results go into the cache and are merged with the archive index. OpenCode keeps sessions in SQLite: teri opens the database read-only and gets the stats with aggregate queries. To archive a session it exports it as JSONL whose content matches `opencode session export`, and restoring hands it to `opencode session import`. Ratatui draws the UI, and the preview reads only the last 256 KB of a file.
+teri has no daemon and no async runtime. At startup, a background thread lists `~/.claude/projects/*/*.jsonl` (including `subagents/`) and `~/.codex/sessions/**/rollout-*.jsonl(.zst)` and `~/.codex/archived_sessions/`. Files missing from the cache, or whose size or modification time changed, are read line by line. teri first checks the line's `type` field, so it parses only message and tool-call lines and skips large items such as encrypted reasoning. Several files are processed in parallel. The results go into the cache and are merged with the archive index. OpenCode keeps sessions in SQLite: teri opens the database read-only and gets the stats with aggregate queries. To archive a session it exports it as JSONL whose content matches `opencode session export`, and restoring hands it to `opencode session import`. Ratatui draws the UI, and the preview reads only the last 256 KB of a file.
 
 ```mermaid
 flowchart LR
@@ -273,7 +318,9 @@ src/context.rs                 Unified event stream: context use, make-up, compa
 src/pack.rs                    L1 / L2 / L3 packs, the shared compaction prompt, model summaries
 src/pins.rs                    Pinned messages
 src/policy.rs                  Reading and writing each client's compaction settings and hooks (with backups)
-src/hook.rs                    Compaction hooks: snapshot, checkpoint, re-inject
+src/hook.rs                    Compaction hooks: snapshot, checkpoint, re-inject; Claude status line
+src/memory.rs                  Project memory: the AGENTS.md brief block, the CLAUDE.md import
+src/marks.rs                   Stars and notes
 src/parse.rs                   Claude / Codex / OpenCode native records → role, kind, text
 src/util.rs                    Time, atomic writes, secret masking, UUIDs
 ```
@@ -282,7 +329,7 @@ src/util.rs                    Time, atomic writes, secret masking, UUIDs
 
 ## Roadmap
 
-0.3.0 is the first "context management" release. The list comes from a code review of 0.2 and a feature discussion; items are ticked as they land.
+0.3.0 was the first "context management" release; 0.4.0 finishes most of the list. The list comes from a code review of 0.2 and a feature discussion; items are ticked as they land.
 
 **Fixes**
 
@@ -292,8 +339,8 @@ src/util.rs                    Time, atomic writes, secret masking, UUIDs
 - [x] Packs were budgeted in bytes, not tokens, so Chinese sessions were cut too hard
 - [x] The UI froze while a pack was built (now built in the background)
 - [x] Every archive run re-compressed the whole file (now incremental)
-- [ ] Pack text reaches `claude` / `codex` / `opencode` as a command-line argument, so other users on the machine can see it with `ps`
-- [ ] Claude subagent sessions, Codex `.zst` archived sessions and OpenCode child sessions are not read
+- [x] Pack text reached `claude` / `codex` / `opencode` as a command-line argument, so other users on the machine could see it with `ps` (0.4: native `--append-system-prompt-file`, or the model reads the file)
+- [x] Claude subagent sessions, Codex `.zst` and archived sessions, and OpenCode child sessions were not read (0.4)
 
 **See the context**
 
@@ -301,7 +348,7 @@ src/util.rs                    Time, atomic writes, secret masking, UUIDs
 - [x] Compaction timeline: each native compaction in the reader, the count in the list
 - [x] Context make-up: by kind and by tool, plus the largest items
 - [x] Waste hints: files read again and again, huge tool outputs
-- [ ] Per-project token and cost trends
+- [x] Per-project token and cost stats (`teri stats`; only OpenCode records cost)
 
 **Compression engine**
 
@@ -312,8 +359,9 @@ src/util.rs                    Time, atomic writes, secret masking, UUIDs
 - [x] Pinned messages always survive
 - [x] Tool outputs with errors are kept
 - [x] Token-based budgets
-- [ ] Budget for a target window (e.g. "15% of the Codex window")
-- [ ] Pick items or edit the pack in `$EDITOR` before handing off
+- [x] Budget for the receiving product's window (default 15%, `TERI_PACK_PCT`)
+- [x] Edit the pack in `$EDITOR` before handing off
+- [ ] Pick which items to carry over
 
 **Working with each client's compaction**
 
@@ -321,28 +369,30 @@ src/util.rs                    Time, atomic writes, secret masking, UUIDs
 - [x] One compaction prompt shared by Claude (via the hook) and Codex (via config)
 - [x] Compaction hooks: full archive plus an L2 checkpoint before compaction
 - [x] Put pins and working state back after compaction
-- [ ] `teri statusline`: context gauge for the Claude status line, with a hand-off hint past a threshold
-- [ ] OpenCode compaction prompt and hooks (once it offers a way, or through a plugin)
+- [x] `teri statusline`: context gauge for the Claude status line, with a hand-off hint past a threshold
+- [x] OpenCode compaction prompt and hooks (through the native plugin `compaction` hook)
 
 **Session surgery**
 
 - [x] Slim and continue (Claude, Codex)
-- [ ] Slimming for OpenCode
-- [ ] Fork a new session from turn N
-- [ ] Merge several sessions into one pack
+- [ ] Slimming for OpenCode (for now, use its native `compaction.keep` and the plugin)
+- [x] Fork a new session from turn N (native first)
+- [x] Merge several sessions into one pack
 
 **Project memory**
 
-- [ ] Project brief distilled from all sessions (conventions, decisions, pitfalls), optionally synced into CLAUDE.md / AGENTS.md
-- [ ] Check that CLAUDE.md and AGENTS.md agree
-- [ ] Full-text search across every session
-- [ ] Tags, stars and notes
+- [x] Project brief distilled from recent sessions (conventions, decisions, pitfalls), written into AGENTS.md
+- [x] One memory file for all three: CLAUDE.md imports AGENTS.md with Claude's native `@AGENTS.md`
+- [x] Full-text search across every session
+- [x] Stars and notes; renames go to each client's own title
+- [ ] Tags
 
 **CLI and upkeep**
 
 - [x] `teri ctx`, `teri pack`, `teri slim`
-- [ ] `teri stats`
-- [ ] Cleanup policy: prune old sessions by age and size cap
+- [x] `teri stats`, `teri fork`, `teri grep`, `teri rename`, `teri prune`, `teri brief`, `teri memory`
+- [x] Cleanup by age (`teri prune`); Claude's `cleanupPeriodDays` is in the policy panel
+- [ ] Cleanup by size cap
 - [x] Incremental archives
 
 ## Development

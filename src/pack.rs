@@ -217,14 +217,33 @@ pub fn build(s: &Session, project: &str, level: Level) -> R<Pack> {
     build_from(s, project, level, &d)
 }
 
+/// Token budget for `level` when the pack goes to `target`: the level's own budget, capped
+/// at `TERI_PACK_PCT` (default 15) percent of the target's context window.
+pub fn budget_for(level: Level, target: Option<Client>) -> u64 {
+    let Some(t) = target else { return level.budget() };
+    let pct: u64 = std::env::var("TERI_PACK_PCT")
+        .ok()
+        .and_then(|s| s.trim().trim_end_matches('%').parse().ok())
+        .filter(|p| (1..=90).contains(p))
+        .unwrap_or(15);
+    let reported = (t == Client::Codex).then_some(258_400);
+    let win = context::window_for(t, reported, 0);
+    level.budget().min(win * pct / 100).max(4_000)
+}
+
 pub fn build_from(s: &Session, project: &str, level: Level, d: &Doc) -> R<Pack> {
+    build_for(s, project, level, d, None)
+}
+
+pub fn build_for(s: &Session, project: &str, level: Level, d: &Doc, target: Option<Client>) -> R<Pack> {
+    let budget_all = budget_for(level, target);
     let pins = pins::for_session(&s.key());
     let pin_md = pins::md(&pins, s.client.label());
     let mut o = header(s, project, d, level);
     let native = d.last_summary().is_some();
     match level {
         Level::Brief => {
-            let budget = level.budget().saturating_sub(est_tokens(&pin_md) + 600);
+            let budget = budget_all.saturating_sub(est_tokens(&pin_md) + 600);
             let (from, nb) = match native_block(s.client, d, budget * 2 / 5) {
                 Some(b) => (d.live_start() + 1, b),
                 None => (0, String::new()),
@@ -253,7 +272,7 @@ pub fn build_from(s: &Session, project: &str, level: Level, d: &Doc) -> R<Pack> 
                 o.push_str(&b);
             }
             let used = est_tokens(&o);
-            let rest = level.budget().saturating_sub(used).max(2_000);
+            let rest = budget_all.saturating_sub(used).max(2_000);
             let (body, _) = fit(&entries(s.client, d, d.live_start()), rest, 0);
             o.push_str("## 最近几轮\n");
             o.push_str(&body);
@@ -312,6 +331,65 @@ pub fn write(s: &Session, p: &Pack) -> R<PathBuf> {
     mkdir_private(&packs_dir()).ctx("create packs dir")?;
     atomic_write(&path, p.text.as_bytes()).ctx("write pack")?;
     Ok(path)
+}
+
+/// One handoff pack for several sessions: each gets its structured state (L2) and its last
+/// turns, oldest session first, inside one shared budget. Returns the text and its path.
+pub fn build_merged(list: &[Session], project: &str, target: Option<Client>) -> R<(String, PathBuf)> {
+    if list.len() < 2 {
+        return Err("至少要选两个会话".into());
+    }
+    let mut list = list.to_vec();
+    list.sort_by_key(|s| s.meta.last_ts);
+    let per = (budget_for(Level::State, target) * 2 / list.len() as u64).max(3_000);
+    let name = Path::new(project)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut o = format!(
+        "# 多会话合并交接 · {}\n\n",
+        if name.is_empty() { project } else { &name }
+    );
+    o.push_str(&format!(
+        "- 合并了 {} 个会话（按时间先后）；每个会话的原始文件路径都在下面，需要细节时可以直接读取\n- 项目目录：`{project}`\n",
+        list.len()
+    ));
+    if let Some(g) = git_summary(project) {
+        o.push_str(&format!("- Git：{}\n", one_line(&g, 300)));
+    }
+    o.push('\n');
+    for (i, s) in list.iter().enumerate() {
+        let d = context::load(s)?;
+        let pins = pins::for_session(&s.key());
+        let mut part = format!(
+            "## {}. {} · {}（{}）\n\n- 会话：{} `{}`，{} 条消息，最后更新 {}\n",
+            i + 1,
+            s.client.label(),
+            one_line(&s.title(), 80),
+            s.short_id(),
+            s.client.label(),
+            s.meta.id,
+            s.meta.msgs,
+            local(s.meta.last_ts)
+        );
+        if let Some(p) = &s.path {
+            part.push_str(&format!("- 原始会话：`{}`\n", p.display()));
+        }
+        part.push('\n');
+        part.push_str(&pins::md(&pins, s.client.label()));
+        part.push_str(&context::state_md(&context::state(&d), None));
+        let rest = per.saturating_sub(est_tokens(&part)).max(1_000);
+        let (body, _) = fit(&entries(s.client, &d, d.live_start()), rest, 0);
+        part.push_str("### 最后几轮\n");
+        part.push_str(&body);
+        o.push_str(&part);
+        o.push('\n');
+    }
+    let (text, _) = redact(&o);
+    let path = packs_dir().join(format!("{}-merged-{}.md", compact_stamp(now_ms()), list.len()));
+    mkdir_private(&packs_dir()).ctx("create packs dir")?;
+    atomic_write(&path, text.as_bytes()).ctx("write pack")?;
+    Ok((text, path))
 }
 
 // ---------------------------------------------------------------- compaction prompt
@@ -402,8 +480,23 @@ pub fn ai_summary(s: &Session, project: &str, d: &Doc) -> R<(Client, String)> {
         prompt(),
         redact(&src).0
     );
+    let out = ask_model(who, &input)?;
+    if out.trim().len() < 40 {
+        return Err(format!("{} 返回的摘要太短：{}", who.label(), one_line(&out, 120)));
+    }
+    let cf = cache_file(s);
+    if let Some(dir) = cf.parent() {
+        let _ = mkdir_private(dir);
+    }
+    let _ = atomic_write(&cf, out.as_bytes());
+    Ok((who, out))
+}
+
+/// One headless, tool-less, unsaved call to `who` with `input` on stdin.
+pub fn ask_model(who: Client, input: &str) -> R<String> {
     let work = data_dir().join("work");
     mkdir_private(&work).ctx("create work dir")?;
+    let input = input.to_string();
     let out = match who {
         Client::Claude => {
             let mut c = Command::new(who.bin());
@@ -433,15 +526,7 @@ pub fn ai_summary(s: &Session, project: &str, d: &Doc) -> R<(Client, String)> {
         }
         Client::OpenCode => return Err("OpenCode 不能用来生成摘要".into()),
     };
-    if out.trim().len() < 40 {
-        return Err(format!("{} 返回的摘要太短：{}", who.label(), one_line(&out, 120)));
-    }
-    let cf = cache_file(s);
-    if let Some(dir) = cf.parent() {
-        let _ = mkdir_private(dir);
-    }
-    let _ = atomic_write(&cf, out.as_bytes());
-    Ok((who, out))
+    Ok(out)
 }
 
 /// Remove a directory tree only if it holds no files at all.

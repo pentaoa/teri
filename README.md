@@ -84,7 +84,7 @@ cargo install --path . --locked
 
 ## 上下文管理
 
-teri 0.3 起把「上下文」当作一等公民：看得见、压得好、能统一管住三家的原生压缩。
+teri 0.3 起把「上下文」当作一等公民：看得见、压得好、能统一管住三家的原生压缩。原则是**能用原生的就用原生的**：设置写进各家自己的配置，钩子用各家自己的钩子，分叉、改名、交接都优先走各家自己的命令和接口，只有它们没有的才由 teri 补上。
 
 | 功能 | 做什么 |
 | --- | --- |
@@ -97,6 +97,13 @@ teri 0.3 起把「上下文」当作一等公民：看得见、压得好、能�
 | **压缩策略** | 项目菜单 →「压缩策略…」：按项目或全局，统一设置三家的自动压缩开关和触发点；写配置前一定备份 |
 | **统一压缩提示词** | 一份提示词（`~/.local/share/teri/compact-prompt.md`）同时用于 L3 摘要、Claude 的压缩钩子和 Codex 的 `experimental_compact_prompt_file` |
 | **压缩钩子** | 一键安装 `PreCompact` / `SessionStart(compact)` 钩子：压缩前完整归档并留一份 L2 检查点；Claude 按统一提示词写摘要；压缩后补回钉住的内容和待办、改动列表 |
+| **OpenCode 压缩插件** | 一键安装 `.opencode/plugins/teri.js`，用 OpenCode 原生的 `compaction` 钩子：压缩前归档、留检查点，并把统一提示词、钉住的内容和工作状态交给 OpenCode 的摘要模型 |
+| **Claude 状态栏** | `teri statusline` 接到 Claude 原生的 `statusLine`：显示水位、压缩次数，快到压缩点时提醒（阈值 `TERI_STATUSLINE_WARN`，默认 80%） |
+| **按目标窗口定预算** | 交接给哪个产品，压缩包就按它的窗口封顶（默认 15%，`TERI_PACK_PCT` 可调） |
+| **交接前修改** | 压缩预览里按 <kbd>e</kbd> 用 `$EDITOR` 打开当前级别，改完回车就用改过的版本 |
+| **从任意一轮分叉** | 全文里按 <kbd>f</kbd>：保留到当前这一轮，分出一个新会话继续。OpenCode 用自己的 `session.fork`；在最后一轮分叉时 Claude 用 `--fork-session`、Codex 用 `codex fork`；中途分叉时 teri 复制出截断的新会话 |
+| **多会话合并交接** | 会话列表里按 <kbd>空格</kbd> 多选，菜单里「合并已选的会话」：每个会话的结构化状态和最后几轮合成一个交接包 |
+| **交接不经过命令行参数** | 交接包不再出现在 `ps` 里：Claude 用原生的 `--append-system-prompt-file`，Codex / OpenCode 收到文件路径自己读 |
 
 <details>
 <summary>三家压缩设置对照</summary>
@@ -107,10 +114,25 @@ teri 0.3 起把「上下文」当作一等公民：看得见、压得好、能�
 | 全局 | `~/.claude/settings.json` | `~/.codex/config.toml`、`~/.codex/hooks.json` | `~/.config/opencode/opencode.json` |
 | 自动压缩开关 | `autoCompactEnabled` | — | `compaction.auto` |
 | 触发点 | `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`（写在 `env`） | `model_auto_compact_token_limit` | `compaction.buffer` |
-| 压缩提示词 | `PreCompact` 钩子的输出 | `experimental_compact_prompt_file` | 官方未提供 |
-| 压缩钩子 | `PreCompact`、`SessionStart` | `PreCompact`、`SessionStart`（首次需在 Codex 里用 `/hooks` 信任） | 暂不支持 |
+| 压缩提示词 | `PreCompact` 钩子的输出 | `experimental_compact_prompt_file` | 插件在 `compaction` 钩子里加到摘要模型的系统提示 |
+| 压缩钩子 | `PreCompact`、`SessionStart` | `PreCompact`、`SessionStart`（首次需在 Codex 里用 `/hooks` 信任） | `.opencode/plugins/teri.js`（全局为 `~/.config/opencode/plugins/`） |
+| 会话保留 | `cleanupPeriodDays`（默认 30 天后自动删除） | — | — |
+| 状态栏 | `statusLine` → `teri statusline` | 用 Codex 自带的 | — |
 
 </details>
+
+## 会话与项目
+
+| 功能 | 做什么 |
+| --- | --- |
+| **子代理会话** | Claude 的 `subagents/`、Codex 的子线程和自动审批（guardian）会话、OpenCode 的子会话，都挂在父会话下面（列表里显示 ⑂n，菜单里查看），不再混在列表里 |
+| **Codex 压缩和归档的会话** | 读取 Codex 自己压缩的 `.jsonl.zst` 和 `codex archive` 归档的会话；继续时先用 `codex unarchive` 恢复 |
+| **全文搜索** | 按 <kbd>S</kbd>：在本项目所有会话的对话、工具调用和输出里搜，回车跳到原文那一条；命令行用 `teri grep` |
+| **改名** | 写回各家自己的标题：Claude 的 `custom-title` 记录（和 `/rename` 一样）、Codex 的 `session_index.jsonl`、OpenCode 的 `session.update` |
+| **星标和备注** | <kbd>s</kbd> 加星标，菜单里写备注；只存在 teri 里。列表搜索 `★` 只看星标 |
+| **用量统计** | `teri stats`：各客户端的会话、消息、输入 / 缓存 / 输出 token（含子代理）、OpenCode 自己记的费用、近 14 天走势、最耗 token 的会话 |
+| **清理** | `teri prune --days N`：N 天没动过的会话先完整归档、核对，再从原位置删除；默认只列出 |
+| **项目记忆** | 项目菜单 →「项目记忆…」：用你自己的 claude / codex 从最近的会话提炼项目简报，预览后写进 `AGENTS.md` 的 teri 区块（Codex、OpenCode 原生读取）；再一键在 `CLAUDE.md` 加上 `@AGENTS.md`，三家读同一份 |
 
 <details>
 <summary>会话操作详解</summary>
@@ -118,11 +140,14 @@ teri 0.3 起把「上下文」当作一等公民：看得见、压得好、能�
 | 操作 | 做什么 |
 | --- | --- |
 | **继续这个会话** | 原生恢复：`claude --resume <id>` / `codex resume <id>` / `opencode --session <id>`，在会话原来的工作目录里启动 |
-| **压缩后转到另一个产品继续** | 把会话压缩成交接包，在另一个产品里开新会话（每个产品各有一项），交接包作为第一条消息 |
+| **压缩后转到另一个产品继续** | 把会话压缩成交接包，在另一个产品里开新会话（每个产品各有一项），新会话从交接包开始 |
 | **压缩后开新的同产品会话** | 上下文太长时用：新会话只带压缩后的上下文 |
 | **上下文分析** | 见上文「上下文管理」 |
 | **瘦身后继续** | 生成瘦身副本并在其中继续，原会话不动 |
 | **只生成压缩包** | L1 / L2 / L3 任选，写到 `~/.local/share/teri/packs/`，可以用分页器直接打开 |
+| **改名 / 星标 / 备注** | 见上文「会话与项目」 |
+| **子代理会话** | 有子代理时出现，只读查看 |
+| **合并已选的会话** | 用空格选了两个以上会话时出现 |
 | **导出** | Markdown（只含对话）、Markdown（含工具调用和输出）、原始 JSONL（OpenCode 为可 `opencode session import` 的 JSON）、压缩交接包；导出前会遮盖密钥 |
 | **复制 / 移动到其他项目** | 改写会话里的项目路径并分配新的会话 ID，之后可以在目标目录里原生继续；移动 = 复制 + 原会话归档后删除。OpenCode 会话暂不支持 |
 | **立即归档 / 从归档恢复** | gzip 归档，记录 SHA-256；恢复时校验，原位置已有文件就不覆盖。OpenCode 会话通过 `opencode session import` 恢复 |
@@ -137,7 +162,7 @@ teri 0.3 起把「上下文」当作一等公民：看得见、压得好、能�
 - 去掉工具输出。工具调用只留一行，Codex 包在 `exec_command` 里的调用只留命令本身。
 - API key、令牌、私钥块、JWT 等替换成 `[REDACTED:类型]`。
 
-交接包不超过 96 KB 时，直接作为新会话的第一条消息；更大时，第一条消息里只给出文件路径。
+交接包的内容不经过命令行参数（不会出现在 `ps` 里）：Claude 用原生的 `--append-system-prompt-file` 读入，Codex 和 OpenCode 收到文件路径后自己读取。
 
 <p align="center">
   <img src="assets/teri-reader.png" alt="teri 全文阅读视图" width="100%">
@@ -162,6 +187,8 @@ teri 0.3 起把「上下文」当作一等公民：看得见、压得好、能�
 | 全文 | ← → | 跳到上一轮 / 下一轮提问 |
 | 全文 | t 或 Tab | 显示或隐藏工具调用和输出，保持阅读位置 |
 | 全文 | p | 钉住或取消钉住 ▸ 所指的消息；n / N 跳到下一条 / 上一条 |
+| 全文 | f | 从 ▸ 所在的这一轮分叉出新会话 |
+| 压缩包 | e | 用 `$EDITOR` 修改当前级别，回车时用修改后的版本 |
 | 压缩包 | ← → / ↑ ↓ / Enter | 切换 L1 / L2 / L3 / 滚动 / 使用（L3 未生成时先生成） |
 | 压缩策略 | ↑ ↓ / ← → / Enter | 选择 / 修改 / 保存 |
 | 任意 | Esc | 关闭菜单、退出全文、清除搜索；在最外层退出 |
@@ -176,6 +203,9 @@ teri 0.3 起把「上下文」当作一等公民：看得见、压得好、能�
 | 会话 | t | 压缩后转到另一个产品继续 |
 | 会话 | z | 生成压缩包（L1 / L2 / L3） |
 | 会话 | i | 上下文分析 |
+| 会话 | 空格 | 多选（用于合并交接） |
+| 会话 | s | 加 / 取消星标 |
+| 任意 | S | 全文搜索本项目所有会话 |
 | 会话 | e | 导出 |
 | 会话 | a | 立即归档 |
 | 会话 | d 或 Delete | 删除（先归档） |
@@ -201,7 +231,16 @@ teri 0.3 起把「上下文」当作一等公民：看得见、压得好、能�
 | `teri archive [--all] [--quiet]` | 归档当前项目（或全部项目）里有新内容的会话；只追加的会话只压缩新增部分 |
 | `teri ctx <会话ID>` | 上下文分析：用量、构成、最大的几条、能省下的、压缩记录 |
 | `teri pack <会话ID> [--level 1\|2\|3]` | 生成压缩包并打印路径 |
+| `teri pack <ID> <ID>...` | 把多个会话合并成一个交接包 |
 | `teri slim <会话ID>` | 生成瘦身副本，打印新会话文件 |
+| `teri fork <会话ID> [--turn N]` | 保留前 N 轮分叉（默认全部），打印继续新会话的命令 |
+| `teri rename <会话ID> <新标题>` | 改名，写回客户端自己的标题记录 |
+| `teri grep <关键词> [--all]` | 全文搜索 |
+| `teri stats [目录] [--all] [--days N]` | 用量统计 |
+| `teri prune --days N [--all] [--yes]` | 清理 N 天没动过的会话（先归档；不加 `--yes` 只预览） |
+| `teri memory [--link]` | 项目记忆文件状态；`--link` 在 CLAUDE.md 加上 `@AGENTS.md` |
+| `teri brief [--write]` | 提炼项目简报；`--write` 写进 AGENTS.md 的 teri 区块 |
+| `teri statusline` | Claude 状态栏（从 stdin 读 Claude 给的 JSON） |
 | `teri hook <事件> --client <c>` | 压缩钩子调用的入口（由 teri 自动安装，一般不用手动运行） |
 
 ```bash
@@ -209,6 +248,9 @@ teri ls
 teri sessions ~/projects/web-app
 teri ctx 3f2a91c0
 teri pack 3f2a91c0 --level 2
+teri grep "connection refused"
+teri stats --all --days 30
+teri prune --days 90          # 先看会删哪些
 # 每小时归档一次
 0 * * * * $HOME/.cargo/bin/teri archive --all --quiet
 ```
@@ -223,6 +265,7 @@ teri pack 3f2a91c0 --level 2
 | `~/.local/share/teri/packs/` | 压缩交接包（`*-l1.md` / `-l2.md` / `-l3.md`），压缩钩子留下的检查点也在这里 |
 | `~/.local/share/teri/compact-prompt.md` | 统一压缩提示词，第一次用到时写入默认内容，可随意修改 |
 | `~/.local/share/teri/pins.json` | 钉住的消息 |
+| `~/.local/share/teri/marks.json` | 星标和备注 |
 | `~/.local/share/teri/summaries/` | L3 模型摘要缓存，按会话和大小区分 |
 | `~/.local/share/teri/events.jsonl` | 压缩钩子的运行记录（时间、会话、触发方式、压缩前用量、检查点路径、错误） |
 | `~/teri-exports/<项目>/` | 导出文件 |
@@ -236,12 +279,14 @@ teri pack 3f2a91c0 --level 2
 | `CLAUDE_CONFIG_DIR` / `CODEX_HOME` | 与 Claude Code / Codex 自己的含义一致，teri 从这里读会话 |
 | `TERI_SUMMARIZER` | L3 摘要用哪个客户端：`claude` 或 `codex`；默认优先用会话自己的客户端 |
 | `TERI_CLAUDE_WINDOW` / `TERI_CODEX_WINDOW` / `TERI_OPENCODE_WINDOW` | 覆盖水位计算用的上下文窗口，如 `200k`、`1m`；默认 Codex 取它记录的值，其余按用量推断（超过 200k 视为 1M） |
+| `TERI_PACK_PCT` | 交接包最多占目标产品窗口的百分比，默认 15 |
+| `TERI_STATUSLINE_WARN` | 状态栏提醒的阈值（百分比），默认 80 |
 
 原文件变短或被改写时，旧归档会改名保留，不会被覆盖。原文件消失后，会话仍然显示，标为 ◌，可以查看、导出或恢复。
 
 ## 工作原理
 
-teri 不运行常驻进程，也不使用异步运行时。启动时，后台线程列出 `~/.claude/projects/*/*.jsonl` 和 `~/.codex/sessions/**/rollout-*.jsonl`。对缓存里没有、或大小和修改时间变了的文件，按行做轻量识别：先看行首的 `type` 字段，只解析消息和工具调用相关的行，跳过加密推理这类大块内容；多个文件并行处理。结果写入缓存，再与归档索引合并。OpenCode 的会话存在 SQLite 里，teri 只读打开数据库，用聚合查询取统计；归档时把一个会话导出成 JSONL，内容和 `opencode session export` 一致，恢复时交给 `opencode session import`。界面用 Ratatui 绘制，预览只读文件末尾 256 KB。
+teri 不运行常驻进程，也不使用异步运行时。启动时，后台线程列出 `~/.claude/projects/*/*.jsonl`（含 `subagents/`）、`~/.codex/sessions/**/rollout-*.jsonl(.zst)` 和 `~/.codex/archived_sessions/`。对缓存里没有、或大小和修改时间变了的文件，按行做轻量识别：先看行首的 `type` 字段，只解析消息和工具调用相关的行，跳过加密推理这类大块内容；多个文件并行处理。结果写入缓存，再与归档索引合并。OpenCode 的会话存在 SQLite 里，teri 只读打开数据库，用聚合查询取统计；归档时把一个会话导出成 JSONL，内容和 `opencode session export` 一致，恢复时交给 `opencode session import`。界面用 Ratatui 绘制，预览只读文件末尾 256 KB。
 
 上下文分析和压缩包从同一条事件流出发：三家的原生记录被统一成提问、回复、思考、工具调用、工具输出、注入内容、压缩这几类，每条带估算的 token 数（中日韩字符按 1 个、其余按 4 字节 1 个估算），有实测用量时按实测值缩放。归档 Claude / Codex 这类只追加的日志时，先核对旧归档对应的前缀 SHA-256，一致就只把新增部分压成一个新的 gzip 段接在后面。
 
@@ -273,7 +318,9 @@ src/context.rs                 统一事件流：上下文用量、构成、压�
 src/pack.rs                    L1 / L2 / L3 压缩包、统一压缩提示词、模型摘要
 src/pins.rs                    钉住的消息
 src/policy.rs                  三家的压缩设置与钩子的读写（带备份）
-src/hook.rs                    压缩钩子：快照、检查点、补回
+src/hook.rs                    压缩钩子：快照、检查点、补回；Claude 状态栏
+src/memory.rs                  项目记忆：AGENTS.md 简报区块、CLAUDE.md 引用
+src/marks.rs                   星标和备注
 src/parse.rs                   Claude / Codex / OpenCode 原生记录 → 角色、类型、文本
 src/util.rs                    时间、原子写、密钥遮盖、UUID
 ```
@@ -282,7 +329,7 @@ src/util.rs                    时间、原子写、密钥遮盖、UUID
 
 ## 路线图
 
-0.3.0 是第一个「上下文管理」版本。清单来自对 0.2 的代码审查和功能讨论，完成一项勾一项。
+0.3.0 是第一个「上下文管理」版本，0.4.0 补齐了清单里的大部分。清单来自对 0.2 的代码审查和功能讨论，完成一项勾一项。
 
 **修复**
 
@@ -292,8 +339,8 @@ src/util.rs                    时间、原子写、密钥遮盖、UUID
 - [x] 交接包按字节而不是 token 估算，中文会话压得过狠
 - [x] 生成交接包时界面卡顿（改为后台生成）
 - [x] 会话变大后每次归档都重新压缩整个文件（改为增量归档）
-- [ ] 交接包内容经命令行参数传给 `claude` / `codex` / `opencode`，同机其他用户可以用 `ps` 看到
-- [ ] Claude 子代理会话、Codex 的 `.zst` 归档会话、OpenCode 子会话没有纳入
+- [x] 交接包内容经命令行参数传给 `claude` / `codex` / `opencode`，同机其他用户可以用 `ps` 看到（0.4：改用原生的 `--append-system-prompt-file` / 让模型自己读文件）
+- [x] Claude 子代理会话、Codex 的 `.zst` 和归档会话、OpenCode 子会话没有纳入（0.4）
 
 **看清上下文**
 
@@ -301,7 +348,7 @@ src/util.rs                    时间、原子写、密钥遮盖、UUID
 - [x] 压缩时间线：全文里显示每次原生压缩，列表显示次数
 - [x] 上下文构成分析：按类型、按工具拆分，列出最大的几条
 - [x] 浪费提示：反复读取的文件、超大工具输出
-- [ ] 项目级的 token 与费用趋势
+- [x] 项目级的 token 与费用统计（`teri stats`；费用只有 OpenCode 自己记录）
 
 **压缩引擎**
 
@@ -312,8 +359,9 @@ src/util.rs                    时间、原子写、密钥遮盖、UUID
 - [x] 钉住消息，压缩时必定保留
 - [x] 保留报错的工具输出
 - [x] 按 token 计预算
-- [ ] 按目标模型窗口设预算（如「压到 Codex 窗口的 15%」）
-- [ ] 交接前逐条勾选或在 `$EDITOR` 里修改
+- [x] 按目标产品的窗口设预算（默认 15%，`TERI_PACK_PCT`）
+- [x] 交接前在 `$EDITOR` 里修改
+- [ ] 交接前逐条勾选要带的内容
 
 **对接各家的压缩**
 
@@ -321,28 +369,30 @@ src/util.rs                    时间、原子写、密钥遮盖、UUID
 - [x] 统一压缩提示词：Claude（经钩子）和 Codex（经配置）共用一份
 - [x] 压缩钩子：压缩前完整归档 + L2 检查点
 - [x] 压缩后补回钉住的内容和工作状态
-- [ ] `teri statusline`：给 Claude 状态栏显示水位，超过阈值时提示交接
-- [ ] OpenCode 的压缩提示词和钩子（等官方提供接口，或经插件实现）
+- [x] `teri statusline`：给 Claude 状态栏显示水位，超过阈值时提示交接
+- [x] OpenCode 的压缩提示词和钩子（经原生插件的 `compaction` 钩子）
 
 **会话手术**
 
 - [x] 瘦身后继续（Claude、Codex）
-- [ ] 瘦身支持 OpenCode
-- [ ] 从第 N 轮分叉出新会话
-- [ ] 多个会话合并成一个交接包
+- [ ] 瘦身支持 OpenCode（目前建议用它原生的 `compaction.keep` 和插件）
+- [x] 从第 N 轮分叉出新会话（原生优先）
+- [x] 多个会话合并成一个交接包
 
 **项目记忆**
 
-- [ ] 项目简报：从所有会话提炼约定、决定和坑，可同步进 CLAUDE.md / AGENTS.md
-- [ ] 检查 CLAUDE.md 与 AGENTS.md 是否一致
-- [ ] 全文搜索所有会话的正文
-- [ ] 标签、星标和备注
+- [x] 项目简报：从最近的会话提炼约定、决定和坑，写进 AGENTS.md
+- [x] CLAUDE.md 与 AGENTS.md 统一：用 Claude 原生的 `@AGENTS.md` 引用，三家读同一份
+- [x] 全文搜索所有会话的正文
+- [x] 星标和备注；改名写回各家自己的标题
+- [ ] 标签
 
 **命令行与维护**
 
 - [x] `teri ctx`、`teri pack`、`teri slim`
-- [ ] `teri stats`
-- [ ] 清理策略：按天数和空间上限清理旧会话
+- [x] `teri stats`、`teri fork`、`teri grep`、`teri rename`、`teri prune`、`teri brief`、`teri memory`
+- [x] 清理：按天数清理旧会话（`teri prune`），Claude 的 `cleanupPeriodDays` 可在压缩策略面板里设
+- [ ] 按空间上限清理
 - [x] 增量归档
 
 ## 开发

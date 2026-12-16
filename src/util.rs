@@ -23,7 +23,9 @@ impl<T, E: Display> Ctx<T> for Result<T, E> {
 
 // ---------------------------------------------------------------- arguments
 
-const BOOL_FLAGS: &[&str] = &["all", "help", "tools", "quiet", "json", "no-tui"];
+const BOOL_FLAGS: &[&str] = &[
+    "all", "help", "tools", "quiet", "json", "no-tui", "yes", "write", "link",
+];
 
 pub struct Args {
     pub pos: Vec<String>,
@@ -650,7 +652,12 @@ pub fn est_tokens(s: &str) -> u64 {
 
 /// 1234 → "1.2k", 1_250_000 → "1.25M".
 pub fn human_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
+    if n >= 1_000_000_000 {
+        let s = format!("{:.2}", n as f64 / 1e9);
+        format!("{}B", s.trim_end_matches('0').trim_end_matches('.'))
+    } else if n >= 100_000_000 {
+        format!("{}M", (n + 500_000) / 1_000_000)
+    } else if n >= 1_000_000 {
         let s = format!("{:.2}", n as f64 / 1e6);
         format!("{}M", s.trim_end_matches('0').trim_end_matches('.'))
     } else if n >= 10_000 {

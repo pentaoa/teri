@@ -55,6 +55,105 @@ pub fn messages(s: &Session, tools: bool) -> R<Vec<Msg>> {
     Ok(collect(s.client, s.reader()?, tools, FULL))
 }
 
+/// A full-text search hit: `msg` indexes `messages(s, true)`.
+#[derive(Clone, Debug)]
+pub struct Hit {
+    pub sess: usize,
+    pub key: String,
+    pub client: Client,
+    pub title: String,
+    pub msg: usize,
+    pub role: String,
+    pub kind: String,
+    pub ts: Option<i64>,
+    pub snippet: String,
+}
+
+fn snippet(text: &str, at: usize, qlen: usize) -> String {
+    let start = text[..at].char_indices().rev().nth(50).map(|(i, _)| i).unwrap_or(0);
+    let end = text[at + qlen..]
+        .char_indices()
+        .nth(70)
+        .map(|(i, _)| at + qlen + i)
+        .unwrap_or(text.len());
+    let mut s = one_line(&text[start..end], 400);
+    if start > 0 {
+        s.insert(0, '…');
+    }
+    if end < text.len() {
+        s.push('…');
+    }
+    s
+}
+
+/// Search the text of every message (tool calls and outputs included) in `which` sessions.
+/// Case-insensitive; a quick byte scan skips sessions that cannot match.
+pub fn search(all: &[Session], which: &[usize], q: &str, limit: usize) -> Vec<Hit> {
+    let q = q.trim();
+    if q.is_empty() {
+        return vec![];
+    }
+    let Ok(pre) = regex::bytes::RegexBuilder::new(&regex::escape(q))
+        .case_insensitive(true)
+        .build()
+    else {
+        return vec![];
+    };
+    let Ok(re) = regex::RegexBuilder::new(&regex::escape(q))
+        .case_insensitive(true)
+        .build()
+    else {
+        return vec![];
+    };
+    let n = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(8);
+    let chunks: Vec<Vec<usize>> = (0..n)
+        .map(|k| which.iter().copied().skip(k).step_by(n).collect())
+        .collect();
+    let mut hits: Vec<Hit> = std::thread::scope(|sc| {
+        let hs: Vec<_> = chunks
+            .into_iter()
+            .map(|ch| {
+                let (pre, re) = (&pre, &re);
+                sc.spawn(move || {
+                    let mut out = vec![];
+                    for i in ch {
+                        let s = &all[i];
+                        let Ok(raw) = read_all(s) else { continue };
+                        if !pre.is_match(&raw) {
+                            continue;
+                        }
+                        let msgs = collect(s.client, Box::new(std::io::Cursor::new(raw)), true, FULL);
+                        for (mi, m) in msgs.iter().enumerate() {
+                            if let Some(mt) = re.find(&m.text) {
+                                out.push(Hit {
+                                    sess: i,
+                                    key: s.key(),
+                                    client: s.client,
+                                    title: s.title(),
+                                    msg: mi,
+                                    role: m.role.clone(),
+                                    kind: m.kind.clone(),
+                                    ts: m.ts,
+                                    snippet: snippet(&m.text, mt.start(), mt.len()),
+                                });
+                            }
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    // prompts and replies before tool noise, newest first
+    hits.sort_by_key(|h| (h.kind != "message", std::cmp::Reverse(h.ts.unwrap_or(0))));
+    hits.truncate(limit);
+    hits
+}
+
 /// The last few messages, read from the tail of the file only.
 pub fn tail(s: &Session, n: usize) -> R<Vec<Msg>> {
     let lim = parse::Limits {
@@ -180,21 +279,30 @@ pub fn markdown(s: &Session, tools: bool) -> R<String> {
 
 /// First prompt for a new session seeded with a pack. Small packs go inline (no file
 /// read needed); large ones are referenced by path.
-pub fn seed_prompt(from: Client, to: Client, pack_path: &Path, text: &str) -> String {
+/// Start `to` with a handoff pack. The pack text never goes on the command line (where `ps`
+/// would show it): Claude gets the file natively via `--append-system-prompt-file`; Codex and
+/// OpenCode get a short prompt that points at the file and read it with their own tools.
+pub fn handoff_cmd(from: Client, to: Client, dir: &str, pack_path: &Path) -> Command {
     let intro = if from == to {
-        format!("这是一段较长 {} 会话压缩后的上下文（teri 生成）。", from.label())
+        format!("这是一段较长 {} 会话压缩后的上下文（teri 生成）", from.label())
     } else {
-        format!("这是从 {} 会话转过来的上下文（teri 生成）。", from.label())
+        format!("这是从 {} 会话转过来的上下文（teri 生成）", from.label())
     };
     let ask = "请先读完，用几句话复述目标、当前进度和下一步，然后等我确认再动手。";
-    if text.len() <= 96_000 {
-        format!(
-            "{intro}{ask}\n\n<context file=\"{}\">\n{text}\n</context>",
-            pack_path.display()
-        )
-    } else {
-        format!("{intro}完整内容在 {}。{ask}", pack_path.display())
+    let mut c = Command::new(to.bin());
+    let prompt = match to {
+        Client::Claude => {
+            c.arg("--append-system-prompt-file").arg(pack_path);
+            format!("{intro}，已经附在系统提示末尾（来自 {}）。{ask}", pack_path.display())
+        }
+        _ => format!("{intro}，在文件 {} 里。{ask}", pack_path.display()),
+    };
+    if to == Client::OpenCode {
+        c.arg("--prompt");
     }
+    c.arg(prompt);
+    c.current_dir(dir);
+    c
 }
 
 // ---------------------------------------------------------------- export
@@ -323,6 +431,68 @@ pub fn copy_to(s: &Session, from_root: &str, to_root: &str) -> R<(String, PathBu
     }
     atomic_write(&dst, out.as_bytes()).ctx(format!("写入 {}", dst.display()))?;
     Ok((new_id, dst))
+}
+
+/// Fork a session so the new one keeps the first `turns` prompts (each with everything that
+/// followed it). Returns the command that opens the fork and a short description.
+///
+/// Native first: forking at the end is `claude --resume <id> --fork-session` /
+/// `codex fork <id>`; OpenCode forks at any message through its own `session.fork` API.
+/// Claude and Codex cannot fork mid-way natively, so teri writes a truncated copy with a new
+/// id and resumes that.
+pub fn fork_at(s: &Session, turns: usize, fallback_dir: &str) -> R<(Command, String)> {
+    let dir = if !s.meta.cwd.is_empty() && Path::new(&s.meta.cwd).is_dir() {
+        s.meta.cwd.clone()
+    } else {
+        fallback_dir.to_string()
+    };
+    let all_turns = s.meta.user_msgs as usize;
+    if s.client == Client::OpenCode {
+        let new_id = crate::opencode::fork(&s.meta.id, turns)?;
+        let mut c = Command::new(s.client.bin());
+        c.arg("--session").arg(&new_id).current_dir(&dir);
+        return Ok((c, format!("OpenCode 原生分叉为 {new_id}")));
+    }
+    if turns >= all_turns {
+        let mut c = Command::new(s.client.bin());
+        match s.client {
+            Client::Claude => c.args(["--resume", &s.meta.id, "--fork-session"]),
+            _ => c.args(["fork", &s.meta.id]),
+        };
+        c.current_dir(&dir);
+        return Ok((c, format!("{} 原生分叉（保留全部 {all_turns} 轮）", s.client.label())));
+    }
+    let raw = read_all(s)?;
+    let text = String::from_utf8(raw).map_err(|_| "会话文件不是合法的 UTF-8")?;
+    let new_id = match s.client {
+        Client::Claude => uuid_v4(),
+        _ => uuid_v7(),
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut seen = 0usize;
+    for l in text.split_inclusive('\n') {
+        if let Ok(v) = serde_json::from_str::<Value>(l.trim_end()) {
+            let p = parse::parse(s.client.key(), &v, FULL);
+            if p.kind == "message" && p.role == "user" && !p.text.trim().is_empty() {
+                seen += 1;
+                if seen > turns {
+                    break;
+                }
+            }
+        }
+        out.push_str(&l.replace(&s.meta.id, &new_id));
+    }
+    let dst = native_dst(s.client, &new_id, &dir)?;
+    if dst.exists() {
+        return Err(format!("{} 已存在", dst.display()));
+    }
+    atomic_write(&dst, out.as_bytes()).ctx(format!("写入 {}", dst.display()))?;
+    let mut ns = s.clone();
+    ns.meta.id = new_id.clone();
+    Ok((
+        resume_cmd(&ns, &dir),
+        format!("保留前 {turns} 轮，复制为新会话 {}", &new_id[..8]),
+    ))
 }
 
 /// Where a new native session file with `id` goes.
@@ -491,6 +661,79 @@ pub fn delete(s: &Session) -> R<()> {
     Ok(())
 }
 
+/// Rename a session the way the client itself does, so the new title shows up there too:
+/// Claude reads the last `custom-title` record in the transcript (what `/rename` appends),
+/// Codex the last `thread_name` for the id in `session_index.jsonl`, OpenCode its
+/// `session.update` API.
+pub fn rename(s: &Session, title: &str) -> R<()> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("标题不能为空".into());
+    }
+    match s.client {
+        Client::Claude => {
+            let p = s.path.as_ref().ok_or("这个会话只剩归档了，先恢复")?;
+            let line = serde_json::json!({"type": "custom-title", "customTitle": title, "sessionId": s.meta.id});
+            append_line(p, &line.to_string())
+        }
+        Client::Codex => {
+            let ts = chrono_like(now_ms());
+            let line = serde_json::json!({"id": s.meta.id, "thread_name": title, "updated_at": ts});
+            append_line(&codex_home().join("session_index.jsonl"), &line.to_string())
+        }
+        Client::OpenCode => crate::opencode::rename(&s.meta.id, title),
+    }
+}
+
+/// RFC 3339 UTC timestamp, the form Codex writes.
+fn chrono_like(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // civil from days (Howard Hinnant)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        ms.rem_euclid(1000)
+    )
+}
+
+fn append_line(p: &Path, line: &str) -> R<()> {
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(p)
+        .ctx(format!("打开 {}", p.display()))?;
+    // keep the file line-delimited even if its last line had no newline
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut buf = String::new();
+    if len > 0 {
+        let mut last = [0u8; 1];
+        use std::io::{Read, Seek, SeekFrom};
+        let mut r = fs::File::open(p).ctx("open")?;
+        r.seek(SeekFrom::Start(len - 1)).ctx("seek")?;
+        r.read_exact(&mut last).ctx("read")?;
+        if last[0] != b'\n' {
+            buf.push('\n');
+        }
+    }
+    buf.push_str(line);
+    buf.push('\n');
+    f.write_all(buf.as_bytes()).ctx(format!("写入 {}", p.display()))
+}
+
 // ---------------------------------------------------------------- commands
 
 pub fn resume_cmd(s: &Session, fallback_dir: &str) -> Command {
@@ -513,6 +756,25 @@ pub fn resume_cmd(s: &Session, fallback_dir: &str) -> Command {
     }
     c.current_dir(dir);
     c
+}
+
+/// Bring a session back into the client's own list before resuming it, using the client's
+/// own command (Codex: `codex unarchive`).
+pub fn prepare_resume(s: &Session) -> R<()> {
+    if s.native_archived() {
+        let out = Command::new(s.client.bin())
+            .args(["unarchive", &s.meta.id])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ctx("codex unarchive")?;
+        if !out.status.success() {
+            return Err(format!(
+                "codex unarchive 失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn new_cmd(client: Client, dir: &str, prompt: Option<&str>) -> Command {
@@ -548,6 +810,11 @@ mod tests {
             tool_summary("[Bash] {\"command\":\"ls\"}"),
             "[Bash] {\"command\":\"ls\"}"
         );
+    }
+    #[test]
+    fn rfc3339() {
+        assert_eq!(chrono_like(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(chrono_like(1_797_400_000_123), "2026-12-16T05:46:40.123Z");
     }
     #[test]
     fn fences_escape() {
