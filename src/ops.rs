@@ -35,7 +35,7 @@ fn collect(c: Client, r: Box<dyn BufRead>, tools: bool, lim: parse::Limits) -> V
         };
         let p = parse::parse(c.key(), &v, lim);
         let keep = match p.kind.as_str() {
-            "message" | "summary" => true,
+            "message" | "summary" | "compaction" | "compact_mark" => true,
             "tool_call" | "tool_result" | "reasoning" => tools,
             _ => false,
         };
@@ -134,7 +134,7 @@ pub fn git_summary(dir: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- markdown / pack
 
-fn fence(t: &str) -> String {
+pub fn fence(t: &str) -> String {
     let mut f = "```".to_string();
     while t.contains(&f) {
         f.push('`');
@@ -176,142 +176,6 @@ pub fn markdown(s: &Session, tools: bool) -> R<String> {
         }
     }
     Ok(o)
-}
-
-pub const PACK_BUDGET: usize = 100_000;
-
-/// A compressed context: header, the opening request(s), then as many of the most
-/// recent turns as fit in `budget` bytes. Tool output is dropped; tool calls become
-/// one-liners. Secrets are redacted.
-pub fn pack(s: &Session, project: &str, budget: usize) -> R<(String, usize)> {
-    let msgs = messages(s, true)?;
-    let entries: Vec<(bool, String)> = msgs
-        .iter()
-        .filter(|m| m.kind != "tool_result" && m.kind != "reasoning")
-        .map(|m| {
-            let ts = m.ts.map(local).unwrap_or_default();
-            if m.kind == "tool_call" {
-                (false, format!("- ⚙ {}\n", one_line(&tool_summary(&m.text), 200)))
-            } else {
-                let lim = if m.is_user() { 4000 } else { 3000 };
-                (
-                    m.is_user(),
-                    format!(
-                        "\n### {} · {ts}\n\n{}\n",
-                        role_label(s.client, m),
-                        trunc(m.text.trim(), lim)
-                    ),
-                )
-            }
-        })
-        .collect();
-    let mut head = String::new();
-    head.push_str(&format!(
-        "# 上下文交接 · {}\n\n",
-        Path::new(project)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    ));
-    head.push_str(&format!(
-        "- 来源：{} 会话 `{}`（{}）\n",
-        s.client.label(),
-        s.meta.id,
-        s.title()
-    ));
-    head.push_str(&format!(
-        "- 时间：{} → {}，共 {} 条消息、{} 次工具调用\n",
-        local(s.meta.first_ts),
-        local(s.meta.last_ts),
-        s.meta.msgs,
-        s.meta.tools
-    ));
-    head.push_str(&format!("- 项目目录：`{project}`\n"));
-    if let Some(g) = git_summary(project) {
-        head.push_str(&format!("- Git：{g}\n"));
-    }
-    let src = s
-        .path
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| archive_file(s.client, &s.meta.id).display().to_string());
-    if s.client == Client::OpenCode && s.path.is_some() {
-        head.push_str(&format!(
-            "- 原始会话：可用 `opencode session export {}` 查看（需要细节时）\n",
-            s.meta.id
-        ));
-    } else {
-        head.push_str(&format!("- 原始会话：`{src}`（需要细节时可以直接读取）\n"));
-    }
-
-    // always keep the first two user requests (the goal), then fill from the end
-    let mut keep = vec![false; entries.len()];
-    let mut used = head.len() + 400;
-    let mut firsts = 0;
-    for (i, (u, t)) in entries.iter().enumerate() {
-        if *u && firsts < 2 && used + t.len() < budget / 3 {
-            keep[i] = true;
-            used += t.len();
-            firsts += 1;
-        }
-        if firsts >= 2 {
-            break;
-        }
-    }
-    for i in (0..entries.len()).rev() {
-        if keep[i] {
-            continue;
-        }
-        if used + entries[i].1.len() > budget {
-            break;
-        }
-        keep[i] = true;
-        used += entries[i].1.len();
-    }
-    let dropped = keep.iter().filter(|k| !**k).count();
-    let mut body = String::new();
-    let mut gap = 0usize;
-    for (i, (_, t)) in entries.iter().enumerate() {
-        if keep[i] {
-            if gap > 0 {
-                body.push_str(&format!("\n> …… 省略 {gap} 条较早的记录 ……\n"));
-                gap = 0;
-            }
-            body.push_str(t);
-        } else {
-            gap += 1;
-        }
-    }
-    if gap > 0 {
-        body.push_str(&format!("\n> …… 省略 {gap} 条记录 ……\n"));
-    }
-    head.push_str(&format!(
-        "- 说明：以下对话已压缩（去掉工具输出，工具调用只保留一行{}）。\n\n## 对话\n",
-        if dropped > 0 {
-            format!("，省略中间 {dropped} 条")
-        } else {
-            String::new()
-        }
-    ));
-    let (text, n) = redact(&(head + &body));
-    Ok((text, n))
-}
-
-pub fn packs_dir() -> PathBuf {
-    data_dir().join("packs")
-}
-
-pub fn write_pack(s: &Session, project: &str) -> R<(PathBuf, String, usize)> {
-    let (text, n) = pack(s, project, PACK_BUDGET)?;
-    let p = packs_dir().join(format!(
-        "{}-{}-{}.md",
-        compact_stamp(now_ms()),
-        s.client.key(),
-        s.short_id()
-    ));
-    mkdir_private(&packs_dir()).ctx("create packs dir")?;
-    atomic_write(&p, text.as_bytes()).ctx("write pack")?;
-    Ok((p, text, n))
 }
 
 /// First prompt for a new session seeded with a pack. Small packs go inline (no file
@@ -389,8 +253,8 @@ pub fn export(s: &Session, kind: ExportKind, project: &str) -> R<(PathBuf, usize
             )
         }
         ExportKind::Pack => {
-            let (t, n) = pack(s, project, PACK_BUDGET)?;
-            (format!("{base}-pack.md"), t.into_bytes(), n)
+            let p = crate::pack::build(s, project, crate::pack::Level::Brief)?;
+            (format!("{base}-pack.md"), p.text.into_bytes(), p.redactions)
         }
         ExportKind::Raw if s.client == Client::OpenCode => {
             let v = crate::opencode::to_import(&read_all(s)?)?;
@@ -453,9 +317,20 @@ pub fn copy_to(s: &Session, from_root: &str, to_root: &str) -> R<(String, PathBu
         let l2 = re.replace_all(l, format!("{}${{1}}", to_root.replace('$', "$$")).as_str());
         out.push_str(&l2.replace(&s.meta.id, &new_id));
     }
-    let dst = match s.client {
-        Client::Claude => claude_dir_for(&new_cwd).join(format!("{new_id}.jsonl")),
-        Client::OpenCode => unreachable!("rejected above"),
+    let dst = native_dst(s.client, &new_id, &new_cwd)?;
+    if dst.exists() {
+        return Err(format!("{} 已存在", dst.display()));
+    }
+    atomic_write(&dst, out.as_bytes()).ctx(format!("写入 {}", dst.display()))?;
+    Ok((new_id, dst))
+}
+
+/// Where a new native session file with `id` goes.
+fn native_dst(c: Client, id: &str, cwd: &str) -> R<PathBuf> {
+    let new_id = id;
+    Ok(match c {
+        Client::Claude => claude_dir_for(cwd).join(format!("{new_id}.jsonl")),
+        Client::OpenCode => return Err("OpenCode 会话暂不支持".into()),
         Client::Codex => {
             let (y, m, d, h, mi, se) = local_parts(now_ms());
             codex_home()
@@ -467,12 +342,123 @@ pub fn copy_to(s: &Session, from_root: &str, to_root: &str) -> R<(String, PathBu
                     "rollout-{y:04}-{m:02}-{d:02}T{h:02}-{mi:02}-{se:02}-{new_id}.jsonl"
                 ))
         }
+    })
+}
+
+/// Tool outputs bigger than this (estimated tokens) are replaced when slimming.
+pub const SLIM_THRESHOLD: u64 = 1_500;
+
+fn slim_note(text: &str, tokens: u64) -> String {
+    format!(
+        "[teri 瘦身：这里原本是约 {} token 的工具输出，已省略。需要时请重新运行对应命令或读取文件。开头：{}]",
+        human_tokens(tokens),
+        one_line(text, 300)
+    )
+}
+
+fn block_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Shrink one tool output in place; returns tokens saved.
+fn slim_value(out: &mut Value, images: bool) -> u64 {
+    let text = block_text(out);
+    let imgs = out
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|b| b["type"] == "image" || b["type"] == "input_image")
+                .count()
+        })
+        .unwrap_or(0) as u64;
+    let t = est_tokens(&text) + if images { imgs * 1_500 } else { 0 };
+    if t <= SLIM_THRESHOLD {
+        return 0;
+    }
+    let note = slim_note(&text, t);
+    let saved = t.saturating_sub(est_tokens(&note));
+    *out = match out {
+        // keep the client's own shape: a list of text blocks stays a list
+        Value::Array(_) => serde_json::json!([{"type": if images { "text" } else { "input_text" }, "text": note}]),
+        _ => Value::String(note),
     };
+    saved
+}
+
+/// A copy of the session, resumable natively, with large tool outputs replaced by a
+/// one-line note. The original stays untouched. Returns (new id, file, tokens saved).
+pub fn slim_copy(s: &Session) -> R<(String, PathBuf, u64)> {
+    let raw = read_all(s)?;
+    let text = String::from_utf8(raw).map_err(|_| "会话文件不是合法的 UTF-8")?;
+    let new_id = match s.client {
+        Client::Claude => uuid_v4(),
+        Client::Codex => uuid_v7(),
+        Client::OpenCode => return Err("OpenCode 会话暂不支持瘦身".into()),
+    };
+    let mut saved = 0u64;
+    let mut out = String::with_capacity(text.len());
+    for l in text.split_inclusive('\n') {
+        let body = l.trim_end_matches('\n');
+        let mut changed = false;
+        if body.contains("tool_result") || body.contains("_output") {
+            if let Ok(mut v) = serde_json::from_str::<Value>(body) {
+                match s.client {
+                    Client::Claude => {
+                        if let Some(blocks) = v["message"]["content"].as_array_mut() {
+                            for b in blocks.iter_mut().filter(|b| b["type"] == "tool_result") {
+                                let n = slim_value(&mut b["content"], true);
+                                if n > 0 {
+                                    saved += n;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            // the readable copy Claude keeps next to the API content
+                            if let Some(o) = v.as_object_mut() {
+                                o.remove("toolUseResult");
+                            }
+                        }
+                    }
+                    Client::Codex => {
+                        let pt = v["payload"]["type"].as_str().unwrap_or("").to_string();
+                        if v["type"] == "response_item" && pt.ends_with("_output") {
+                            let n = slim_value(&mut v["payload"]["output"], false);
+                            if n > 0 {
+                                saved += n;
+                                changed = true;
+                            }
+                        }
+                    }
+                    Client::OpenCode => {}
+                }
+                if changed {
+                    out.push_str(&v.to_string().replace(&s.meta.id, &new_id));
+                    out.push('\n');
+                    continue;
+                }
+            }
+        }
+        out.push_str(&l.replace(&s.meta.id, &new_id));
+    }
+    if saved == 0 {
+        return Err("没有超过 1.5k token 的工具输出，不需要瘦身".into());
+    }
+    let cwd = if s.meta.cwd.is_empty() { "." } else { &s.meta.cwd };
+    let dst = native_dst(s.client, &new_id, cwd)?;
     if dst.exists() {
         return Err(format!("{} 已存在", dst.display()));
     }
     atomic_write(&dst, out.as_bytes()).ctx(format!("写入 {}", dst.display()))?;
-    Ok((new_id, dst))
+    Ok((new_id, dst, saved))
 }
 
 /// Archive (so nothing is lost), then remove the native file.

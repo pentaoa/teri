@@ -1,7 +1,12 @@
+mod context;
+mod hook;
 mod model;
 mod opencode;
 mod ops;
+mod pack;
 mod parse;
+mod pins;
+mod policy;
 mod tui;
 mod util;
 
@@ -17,6 +22,10 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管�
   teri ls              列出项目和会话数
   teri sessions [目录] 列出项目下的会话
   teri archive [--all] 归档当前项目（或全部项目）有新内容的会话，适合放进 cron
+  teri ctx <会话ID>    上下文分析：用量、构成、压缩记录、能省下的
+  teri slim <会话ID>   瘦身：复制出一个大段工具输出换成一行说明的新会话
+  teri pack <会话ID> [--level 1|2|3]
+                       生成压缩包，打印路径（3 = 调用 claude / codex 写摘要）
   teri help | version
 
 界面里：↑↓ 选择 · → 进入 · ← 返回 · ⏎ 操作菜单 · Esc 返回/退出 · ? 帮助
@@ -24,7 +33,8 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管�
 数据：~/.local/share/teri（项目名单、索引缓存、archive/ 归档、packs/ 压缩包）
 导出：~/teri-exports/<项目>/
 环境变量：TERI_HOME、TERI_EXPORT_DIR、TERI_CLAUDE_BIN、TERI_CODEX_BIN、
-          TERI_OPENCODE_BIN、TERI_OPENCODE_DB
+          TERI_OPENCODE_BIN、TERI_OPENCODE_DB、TERI_SUMMARIZER、
+          TERI_CLAUDE_WINDOW、TERI_CODEX_WINDOW、TERI_OPENCODE_WINDOW
 "#;
 
 fn main() {
@@ -46,6 +56,19 @@ fn main() {
         "ls" | "list" => ls(),
         "sessions" => sessions(&args),
         "archive" => archive_cmd(&args),
+        "ctx" => ctx_cmd(&args),
+        "pack" => pack_cmd(&args),
+        "slim" => find_session(&args).and_then(|s| {
+            let (id, path, saved) = ops::slim_copy(&s)?;
+            eprintln!("新会话 {id}，省下约 {} token", human_tokens(saved));
+            println!("{}", path.display());
+            Ok(())
+        }),
+        // run by the compaction hooks teri installs; reads the hook JSON on stdin
+        "hook" => hook::run(
+            args.pos.first().map(|s| s.as_str()).unwrap_or(""),
+            args.opt("client").unwrap_or("claude"),
+        ),
         "version" | "--version" | "-V" => {
             println!("teri {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -165,8 +188,14 @@ fn sessions(args: &Args) -> R<()> {
             Arch::None => "○",
             Arch::Only => "◌",
         };
+        let ctx = if s.meta.ctx > 0 {
+            let w = context::window_for(s.client, s.meta.window, s.meta.max_ctx);
+            format!("{:>3}%", s.meta.ctx * 100 / w.max(1))
+        } else {
+            "   ·".into()
+        };
         println!(
-            "{a} {:<8} {:<36}  {:>4} 条  {:<12} {:>8}  {}",
+            "{a} {:<8} {:<36}  {:>4} 条  {ctx}  {:<12} {:>8}  {}",
             s.client.key(),
             s.meta.id,
             s.meta.msgs,
@@ -175,6 +204,68 @@ fn sessions(args: &Args) -> R<()> {
             one_line(&s.title(), 60)
         );
     }
+    Ok(())
+}
+
+/// A session by id or unique id prefix.
+fn find_session(args: &Args) -> R<Session> {
+    let q = args.pos.first().ok_or("要给出会话 ID（或它的开头几位）")?;
+    let all = scan();
+    let hits: Vec<&Session> = all.iter().filter(|s| s.meta.id.starts_with(q.as_str())).collect();
+    match hits.len() {
+        0 => Err(format!("没有找到会话 {q}")),
+        1 => Ok(hits[0].clone()),
+        n => Err(format!("{q} 匹配到 {n} 个会话，多给几位")),
+    }
+}
+
+fn ctx_cmd(args: &Args) -> R<()> {
+    let s = find_session(args)?;
+    let d = context::load(&s)?;
+    println!("{} · {} · {}\n", s.client.label(), s.meta.id, s.title());
+    for l in context::report(&s, &d) {
+        println!("{l}");
+    }
+    let n = d.compactions().count();
+    if n > 0 {
+        println!("\n压缩记录");
+        for e in d.compactions() {
+            println!(
+                "  {}  {}",
+                e.ts.map(local).unwrap_or_default(),
+                parse::compact_mark_text(Some(e.name.as_str()), e.pre_tokens)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn pack_cmd(args: &Args) -> R<()> {
+    let s = find_session(args)?;
+    let lv = match args.opt("level").unwrap_or("1") {
+        "2" => pack::Level::State,
+        "3" => pack::Level::Ai,
+        _ => pack::Level::Brief,
+    };
+    let reg = Registry::load()?;
+    let project = reg
+        .find(&s.meta.cwd)
+        .map(|i| reg.projects[i].path.clone())
+        .unwrap_or_else(|| s.meta.cwd.clone());
+    let p = pack::build(&s, &project, lv)?;
+    let path = pack::write(&s, &p)?;
+    eprintln!(
+        "{} · 约 {} token（原上下文约 {}）{}",
+        p.level.label(),
+        human_tokens(p.tokens),
+        human_tokens(p.source_tokens),
+        if p.redactions > 0 {
+            format!(" · 遮盖 {} 处密钥", p.redactions)
+        } else {
+            String::new()
+        }
+    );
+    println!("{}", path.display());
     Ok(())
 }
 

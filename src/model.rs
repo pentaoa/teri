@@ -1,7 +1,7 @@
 //! Managed projects, native session discovery (cached) and the local archive.
 use crate::parse::{self, Limits};
 use crate::util::*;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder as GzDecoder;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -182,6 +182,27 @@ pub struct Meta {
     /// messages per local day (day number, count), for the activity graph
     #[serde(default)]
     pub days: Vec<(i64, u32)>,
+    /// context size the client last reported (tokens)
+    #[serde(default)]
+    pub ctx: u64,
+    /// largest context seen in the session
+    #[serde(default)]
+    pub max_ctx: u64,
+    /// context window the client reported (Codex only)
+    #[serde(default)]
+    pub window: Option<u64>,
+    /// native compactions so far
+    #[serde(default)]
+    pub compactions: u32,
+}
+
+impl Meta {
+    fn set_ctx(&mut self, ctx: u64) {
+        if ctx > 0 {
+            self.ctx = ctx;
+            self.max_ctx = self.max_ctx.max(ctx);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -273,7 +294,7 @@ struct Cache {
     v: u32,
     files: HashMap<String, CacheEnt>,
 }
-const CACHE_V: u32 = 2;
+const CACHE_V: u32 = 3;
 
 fn cache_path() -> PathBuf {
     data_dir().join("index-cache.json")
@@ -475,6 +496,35 @@ pub fn scan() -> Vec<Session> {
     sessions
 }
 
+/// One native session file, without scanning everything (used by hooks).
+pub fn session_at(c: Client, p: &Path) -> R<Session> {
+    let md = fs::metadata(p).ctx(format!("stat {}", p.display()))?;
+    let titles = if c == Client::Codex {
+        codex_titles()
+    } else {
+        HashMap::new()
+    };
+    let meta = read_meta(c, p, &titles)?;
+    let mut s = Session {
+        client: c,
+        path: Some(p.to_path_buf()),
+        meta,
+        size: md.len(),
+        mtime: mtime_ms(&md),
+        arch: Arch::None,
+        arch_size: 0,
+    };
+    if let Some(a) = archive_index().get(&(c, s.meta.id.clone())) {
+        s.arch = if a.size == s.size && a.mtime == s.mtime {
+            Arch::Current
+        } else {
+            Arch::Stale
+        };
+        s.arch_size = a.gz_size;
+    }
+    Ok(s)
+}
+
 /// Cheap peek at `"payload":{"type":"X"` without parsing the line.
 fn payload_type(l: &str) -> &str {
     for pat in ["\"payload\":{\"type\":\"", "\"payload\": {\"type\": \""] {
@@ -590,11 +640,15 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                         if pp.branch.as_deref().is_some_and(|b| !b.is_empty()) {
                             m.branch = pp.branch.clone();
                         }
-                        if t == "assistant" {
+                        if t == "assistant" && v["isSidechain"].as_bool() != Some(true) {
                             if let Some(md) = v["message"]["model"].as_str() {
                                 if !md.starts_with('<') {
                                     m.model = Some(md.to_string());
                                 }
+                            }
+                            let u = &v["message"]["usage"];
+                            if u.is_object() {
+                                m.set_ctx(crate::context::claude_usage(u));
                             }
                         }
                         match pp.kind.as_str() {
@@ -612,6 +666,14 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                             }
                             "tool_call" => m.tools += 1,
                             _ => {}
+                        }
+                    }
+                    "system" => {
+                        if l.contains("\"compact_boundary\"") {
+                            m.compactions += 1;
+                            if let Some(ts) = line_ts(l) {
+                                bump_ts(&mut m, ts);
+                            }
                         }
                     }
                     "ai-title" | "custom-title" | "summary" => {
@@ -664,7 +726,27 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                     }
                     continue;
                 }
+                if (l.contains("\"type\":\"compacted\"") || l.contains("\"type\": \"compacted\""))
+                    && top_type(l) == "compacted"
+                {
+                    m.compactions += 1;
+                    continue;
+                }
                 match pt {
+                    "token_count" => {
+                        let Ok(v) = serde_json::from_str::<Value>(l) else {
+                            continue;
+                        };
+                        let info = &v["payload"]["info"];
+                        let last = &info["last_token_usage"];
+                        let tot = last["total_tokens"].as_u64().unwrap_or(0).max(
+                            last["input_tokens"].as_u64().unwrap_or(0) + last["output_tokens"].as_u64().unwrap_or(0),
+                        );
+                        m.set_ctx(tot);
+                        if let Some(w) = info["model_context_window"].as_u64() {
+                            m.window = Some(w);
+                        }
+                    }
                     "message" => {
                         let Ok(v) = serde_json::from_str::<Value>(l) else {
                             continue;
@@ -807,19 +889,42 @@ pub fn archive(s: &Session) -> R<bool> {
         (data, size, mtime)
     };
     let tmp = dir.join(format!(".{}.tmp{}", s.meta.id, std::process::id()));
+    let old: Option<ArchMeta> = read_json(&archive_meta_file(s.client, &s.meta.id)).ok().flatten();
+    let dst = archive_file(s.client, &s.meta.id);
+    // Append-only logs that only grew: compress just the new tail as another gzip member.
+    let mut hasher = Sha256::new();
+    let mut from = 0usize;
+    let mut rewritten = false;
+    if let Some(o) = &old {
+        let n = o.size as usize;
+        if s.client != Client::OpenCode && n > 0 && n <= data.len() && dst.exists() {
+            hasher.update(&data[..n]);
+            if hex(&hasher.clone().finalize()) == o.sha256 && fs::copy(&dst, &tmp).is_ok() {
+                from = n;
+            } else {
+                rewritten = true;
+                hasher = Sha256::new();
+            }
+        }
+    }
+    hasher.update(&data[from..]);
+    let sha = hex(&hasher.finalize());
     let gz_size = {
-        let out = fs::File::create(&tmp).ctx("create temp")?;
+        let out = if from > 0 {
+            fs::OpenOptions::new().append(true).open(&tmp).ctx("open temp")?
+        } else {
+            fs::File::create(&tmp).ctx("create temp")?
+        };
         let mut enc = GzEncoder::new(io::BufWriter::new(out), flate2::Compression::new(6));
-        enc.write_all(&data).ctx("compress")?;
+        enc.write_all(&data[from..]).ctx("compress")?;
         let w = enc.finish().ctx("compress")?;
         let file = w.into_inner().map_err(|e| e.to_string())?;
         file.sync_all().ctx("fsync")?;
         file.metadata().map(|m| m.len()).unwrap_or(0)
     };
-    let dst = archive_file(s.client, &s.meta.id);
-    // A shrunken or rewritten source must not silently replace a longer archive.
-    if let Ok(Some(old)) = read_json::<ArchMeta>(&archive_meta_file(s.client, &s.meta.id)) {
-        if size < old.size {
+    // A shrunken or rewritten source must not silently replace the old archive.
+    if let Some(old) = &old {
+        if size < old.size || rewritten {
             let keep = dir.join(format!("{}.{}.jsonl.gz", s.meta.id, compact_stamp(old.archived_at)));
             let _ = fs::rename(&dst, keep);
         }
@@ -839,7 +944,7 @@ pub fn archive(s: &Session) -> R<bool> {
         src: src.to_string_lossy().into_owned(),
         size,
         mtime,
-        sha256: hex(&Sha256::digest(&data)),
+        sha256: sha,
         gz_size,
         archived_at: now_ms(),
         meta,
@@ -895,6 +1000,56 @@ pub fn read_all(s: &Session) -> R<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn archive_appends_only_the_new_tail() {
+        let home = std::env::temp_dir().join(format!("teri-arch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("TERI_HOME", &home);
+        let src = home.join("s.jsonl");
+        fs::write(&src, "{\"a\":1}\n".repeat(1000)).unwrap();
+        let mk = || {
+            let md = fs::metadata(&src).unwrap();
+            Session {
+                client: Client::Claude,
+                path: Some(src.clone()),
+                meta: Meta {
+                    id: "t1".into(),
+                    ..Default::default()
+                },
+                size: md.len(),
+                mtime: mtime_ms(&md),
+                arch: Arch::Stale,
+                arch_size: 0,
+            }
+        };
+        assert!(archive(&mk()).unwrap());
+        let first = fs::metadata(archive_file(Client::Claude, "t1")).unwrap().len();
+        let mut f = fs::OpenOptions::new().append(true).open(&src).unwrap();
+        f.write_all(b"{\"b\":2}\n").unwrap();
+        drop(f);
+        assert!(archive(&mk()).unwrap());
+        let second = fs::metadata(archive_file(Client::Claude, "t1")).unwrap().len();
+        // the first member is kept byte for byte; a small second member follows
+        assert!(second > first && second < first + 64);
+        let mut s = mk();
+        s.path = None;
+        assert_eq!(read_all(&s).unwrap(), fs::read(&src).unwrap());
+        // a rewritten source starts a fresh archive and keeps the old one aside
+        fs::write(&src, "{\"c\":3}\n".repeat(1200)).unwrap();
+        assert!(archive(&mk()).unwrap());
+        let mut s = mk();
+        s.path = None;
+        assert_eq!(read_all(&s).unwrap(), fs::read(&src).unwrap());
+        let kept = fs::read_dir(archive_root().join("claude"))
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("t1.2"))
+            .count();
+        assert_eq!(kept, 1);
+        std::env::remove_var("TERI_HOME");
+        let _ = fs::remove_dir_all(&home);
+    }
+
     use super::*;
     #[test]
     fn top_level_type() {

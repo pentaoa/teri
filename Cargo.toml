@@ -1,6 +1,6 @@
 [package]
 name = "teri"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A btop-style terminal manager for local Claude Code, Codex and OpenCode sessions: archive, export, compress and hand off."
 license = "MIT"
@@ -20,6 +20,7 @@ regex = "1"
 libc = "0.2"
 unicode-width = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
+toml_edit = "0.22"
 
 [profile.release]
 lto = "thin"

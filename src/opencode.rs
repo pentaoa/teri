@@ -185,6 +185,41 @@ fn scan_inner() -> R<Vec<Session>> {
             s.size += bytes.max(0) as u64;
         }
     }
+    // context: the latest assistant message's token usage; compactions: completed ones
+    let mut st = c
+        .prepare(
+            "select session_id,
+                    coalesce(json_extract(data,'$.tokens.input'),0) + coalesce(json_extract(data,'$.tokens.output'),0)
+                  + coalesce(json_extract(data,'$.tokens.cache.read'),0) + coalesce(json_extract(data,'$.tokens.cache.write'),0)
+             from session_message where type = 'assistant' and json_valid(data) order by session_id, seq",
+        )
+        .ctx("query usage")?;
+    let rows = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .ctx("query usage")?;
+    for (sid, n) in rows.flatten() {
+        if let Some(s) = out.get_mut(&sid) {
+            if n > 0 {
+                s.meta.ctx = n as u64;
+                s.meta.max_ctx = s.meta.max_ctx.max(n as u64);
+            }
+        }
+    }
+    let mut st = c
+        .prepare(
+            "select session_id, count(*) from session_message
+             where type = 'compaction' and json_valid(data) and json_extract(data,'$.status') = 'completed'
+             group by session_id",
+        )
+        .ctx("query compactions")?;
+    let rows = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .ctx("query compactions")?;
+    for (sid, n) in rows.flatten() {
+        if let Some(s) = out.get_mut(&sid) {
+            s.meta.compactions = n as u32;
+        }
+    }
     for (sid, d) in days {
         if let Some(s) = out.get_mut(&sid) {
             let mut v: Vec<(i64, u32)> = d.into_iter().collect();
@@ -372,10 +407,11 @@ pub fn jsonl(id: &str) -> R<Vec<u8>> {
         push(json!({"kind": "message", "message": Value::Object(m)}));
         for (t, p) in own {
             let is_tool = p["type"] == "tool";
+            let failed = p["state"]["status"] == "error";
             let out = if is_tool { tool_output(&p) } else { String::new() };
             push(json!({"kind": "part", "message_id": mid, "time": t, "part": p}));
             if is_tool && !out.is_empty() {
-                push(json!({"kind": "tool_output", "message_id": mid, "time": t, "text": out}));
+                push(json!({"kind": "tool_output", "message_id": mid, "time": t, "text": out, "error": failed}));
             }
         }
     }

@@ -1,8 +1,12 @@
 //! The interactive manager. Arrow keys, Enter and Esc drive everything:
 //!   ↑↓ move · → go deeper (project → sessions → full text) · ← back
 //!   ⏎ action menu for the selected item · Esc back / close / quit
+use crate::context;
 use crate::model::*;
 use crate::ops::{self, ExportKind, Msg};
+use crate::pack::{self, Level, Pack, LEVELS};
+use crate::pins;
+use crate::policy::{self, Policy, Scope};
 use crate::util::*;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::crossterm::execute;
@@ -14,6 +18,7 @@ use ratatui::widgets::{
     ScrollbarOrientation, ScrollbarState, Sparkline, Table, TableState,
 };
 use ratatui::{DefaultTerminal, Frame};
+use std::collections::HashSet;
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -154,12 +159,54 @@ fn str_width(s: &str) -> usize {
     s.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
-/// Render messages as styled lines; returns the lines and the index of each user turn's header.
-fn msg_lines(c: Client, msgs: &[Msg], width: usize, max_body: usize) -> (Vec<Line<'static>>, Vec<usize>) {
+fn msg_fp(m: &Msg) -> String {
+    pins::fingerprint(&m.role, m.ts, &m.text)
+}
+
+/// Context gauge: "▰▰▰▱▱  72%" and its colour.
+fn gauge(s: &Session, cells: usize) -> (String, Color) {
+    if s.meta.ctx == 0 {
+        return (format!("{}    ·", " ".repeat(cells)), MUTED);
+    }
+    let w = context::window_for(s.client, s.meta.window, s.meta.max_ctx);
+    let pct = (s.meta.ctx * 100 / w.max(1)).min(999);
+    let on = ((pct as usize * cells + 50) / 100).min(cells);
+    let c = if pct >= 85 {
+        RED
+    } else if pct >= 60 {
+        YELLOW
+    } else {
+        GREEN
+    };
+    (format!("{}{} {pct:>3}%", "▰".repeat(on), "▱".repeat(cells - on)), c)
+}
+
+/// Render messages as styled lines. Returns the lines, the header line of each user turn
+/// and the header line of every message.
+fn msg_lines(
+    c: Client,
+    msgs: &[Msg],
+    width: usize,
+    max_body: usize,
+    pinned: &HashSet<String>,
+) -> (Vec<Line<'static>>, Vec<usize>, Vec<usize>) {
     let mut lines: Vec<Line<'static>> = vec![];
     let mut users = vec![];
+    let mut starts = vec![];
     for m in msgs {
+        starts.push(lines.len());
+        if m.kind == "compact_mark" {
+            let t = format!(" ⟳ {} ", m.text);
+            let side = width.saturating_sub(str_width(&t)) / 2;
+            lines.push(Line::styled(
+                format!("{}{t}{}", "─".repeat(side), "─".repeat(side)),
+                Style::new().fg(MAGENTA),
+            ));
+            lines.push(Line::default());
+            continue;
+        }
         let (fg, label) = match (m.kind.as_str(), m.role.as_str()) {
+            ("compaction", _) => (MAGENTA, "⟳ 压缩摘要".to_string()),
             ("tool_call", _) => (YELLOW, "⚙ 工具调用".to_string()),
             ("tool_result", _) => (MUTED, "↳ 工具输出".to_string()),
             ("reasoning", _) => (MAGENTA, "… 思考".to_string()),
@@ -171,12 +218,16 @@ fn msg_lines(c: Client, msgs: &[Msg], width: usize, max_body: usize) -> (Vec<Lin
             users.push(lines.len());
         }
         let ts = m.ts.map(|t| ago(t, now_ms())).unwrap_or_default();
-        lines.push(Line::from(vec![
+        let mut head = vec![
             Span::styled(label, Style::new().fg(fg).add_modifier(Modifier::BOLD)),
             Span::styled(format!("  {ts}"), Style::new().fg(MUTED)),
-        ]));
+        ];
+        if !pinned.is_empty() && pinned.contains(&msg_fp(m)) {
+            head.push(Span::styled("  📌 已钉住", Style::new().fg(YELLOW)));
+        }
+        lines.push(Line::from(head));
         let body_style = match m.kind.as_str() {
-            "tool_result" | "reasoning" => Style::new().fg(MUTED),
+            "tool_result" | "reasoning" | "compaction" => Style::new().fg(MUTED),
             "tool_call" => Style::new().fg(Color::Rgb(186, 176, 140)),
             _ => Style::new().fg(TEXT),
         };
@@ -186,6 +237,11 @@ fn msg_lines(c: Client, msgs: &[Msg], width: usize, max_body: usize) -> (Vec<Lin
             m.text.clone()
         };
         let mut body = wrap(text.trim(), width.saturating_sub(2));
+        let max_body = if m.kind == "compaction" {
+            max_body.min(12)
+        } else {
+            max_body
+        };
         if body.len() > max_body {
             let more = body.len() - max_body;
             body.truncate(max_body);
@@ -196,7 +252,7 @@ fn msg_lines(c: Client, msgs: &[Msg], width: usize, max_body: usize) -> (Vec<Lin
         }
         lines.push(Line::default());
     }
-    (lines, users)
+    (lines, users, starts)
 }
 
 // ---------------------------------------------------------------- state
@@ -213,6 +269,11 @@ enum Act {
     View,
     Continue(Client),
     PackOnly,
+    Analyze,
+    Slim,
+    DoSlim,
+    Policy,
+    EditPrompt,
     ExportMenu,
     Export(ExportKind),
     CopyMenu,
@@ -271,6 +332,38 @@ enum Modal {
         sel: usize,
     },
     Help,
+    Text {
+        title: String,
+        key: String,
+        lines: Vec<String>,
+        scroll: usize,
+    },
+    Pack(Box<PackView>),
+    Policy(Box<PolicyView>),
+}
+
+struct PackView {
+    key: String,
+    title: String,
+    from: Client,
+    target: Option<Client>,
+    level: usize,
+    packs: [Option<Result<Pack, String>>; 3],
+    loading: [bool; 3],
+    scroll: usize,
+    height: usize,
+}
+
+const POLICY_ROWS: usize = 10;
+
+struct PolicyView {
+    scopes: Vec<Scope>,
+    scope: usize,
+    old: Policy,
+    new: Policy,
+    sel: usize,
+    codex_window: u64,
+    err: Option<String>,
 }
 
 struct Viewer {
@@ -281,6 +374,8 @@ struct Viewer {
     msgs: Vec<Msg>,
     lines: Vec<Line<'static>>,
     users: Vec<usize>,
+    starts: Vec<usize>,
+    pinned: HashSet<String>,
     width: usize,
     scroll: usize,
     height: usize,
@@ -288,7 +383,21 @@ struct Viewer {
     anchor: Option<f64>,
 }
 
+impl Viewer {
+    /// The message whose header is the first one visible.
+    fn current(&self) -> usize {
+        let i = self.starts.partition_point(|&s| s < self.scroll);
+        if i < self.starts.len() {
+            i
+        } else {
+            self.starts.len().saturating_sub(1)
+        }
+    }
+}
+
 enum Bg {
+    Pack(String, Level, Result<Pack, String>),
+    Report(String, Result<Vec<String>, String>),
     Scanned(Vec<Session>, u64),
     Progress(String),
     Done(String, bool),
@@ -465,6 +574,33 @@ impl App {
                     }
                 }
                 Bg::Progress(t) => self.busy = Some(t),
+                Bg::Pack(key, lv, r) => {
+                    if let Some(Modal::Pack(pv)) = self.modals.last_mut() {
+                        if pv.key == key {
+                            let i = LEVELS.iter().position(|l| *l == lv).unwrap_or(0);
+                            pv.loading[i] = false;
+                            pv.packs[i] = Some(r);
+                        }
+                    }
+                    if !self
+                        .modals
+                        .iter()
+                        .any(|m| matches!(m, Modal::Pack(p) if p.loading.iter().any(|x| *x)))
+                    {
+                        self.busy = None;
+                    }
+                }
+                Bg::Report(key, r) => {
+                    self.busy = None;
+                    if let Some(Modal::Text { key: k, lines, .. }) = self.modals.last_mut() {
+                        if *k == key {
+                            *lines = match r {
+                                Ok(l) => l,
+                                Err(e) => vec![format!("分析失败：{e}")],
+                            };
+                        }
+                    }
+                }
                 Bg::Done(t, ok) => {
                     self.busy = None;
                     if !t.is_empty() {
@@ -544,6 +680,8 @@ impl App {
                     msgs,
                     lines: vec![],
                     users: vec![],
+                    starts: vec![],
+                    pinned: pins::for_session(&s.key()).into_iter().map(|p| p.fp).collect(),
                     width: 0,
                     scroll: usize::MAX,
                     height: 20,
@@ -581,7 +719,8 @@ impl App {
                     Act::Resume,
                 )
             },
-            item("≡", "查看全文", "→", Act::View),
+            item("≡", "查看全文", "→ · p 钉住", Act::View),
+            item("◔", "上下文分析", "构成、压缩记录、能省下的", Act::Analyze),
         ];
         // one handoff entry per other product, the default target first
         let mut targets: Vec<Client> = CLIENTS.into_iter().filter(|c| *c != s.client).collect();
@@ -601,7 +740,20 @@ impl App {
                 "上下文太长时用",
                 Act::Continue(s.client),
             ),
-            item("✎", "只生成压缩包", "不启动会话", Act::PackOnly),
+            Item {
+                enabled: !only && s.client != Client::OpenCode,
+                ..item(
+                    "✂",
+                    "瘦身后继续（新会话）",
+                    if s.client == Client::OpenCode {
+                        "OpenCode 暂不支持"
+                    } else {
+                        "大段工具输出换成一行，原会话不动"
+                    },
+                    Act::Slim,
+                )
+            },
+            item("✎", "只生成压缩包", "L1 / L2 / L3", Act::PackOnly),
             item("⇩", "导出…", "Markdown / JSONL", Act::ExportMenu),
             Item {
                 enabled: others && s.client.can_copy(),
@@ -650,6 +802,7 @@ impl App {
                 "启动 teri 时归档有新内容的会话",
                 Act::ProjAutoArchive,
             ),
+            item("⚙", "压缩策略…", "三家的自动压缩、提示词、钩子", Act::Policy),
             item("✕", "移出管理名单", "不删除任何文件", Act::ProjRemove),
         ];
         self.modals.push(Modal::Menu {
@@ -717,43 +870,75 @@ impl App {
                 self.modals.clear();
                 self.open_viewer();
             }
-            Act::Continue(to) => {
+            Act::Continue(to) => self.open_pack(Some(to)),
+            Act::PackOnly => self.open_pack(None),
+            Act::Analyze => {
                 let Some(s) = sess else { return };
                 self.modals.clear();
-                match ops::write_pack(&s, &proj_dir) {
-                    Ok((path, text, _)) => {
-                        let prompt = ops::seed_prompt(s.client, to, &path, &text);
-                        let c = ops::new_cmd(to, &proj_dir, Some(&prompt));
+                let key = s.key();
+                self.modals.push(Modal::Text {
+                    title: format!("上下文分析 · {}", fit(&s.title(), 40)),
+                    key: key.clone(),
+                    lines: vec!["分析中…".into()],
+                    scroll: 0,
+                });
+                self.busy = Some("分析上下文…".into());
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = context::load(&s).map(|d| context::report(&s, &d));
+                    let _ = tx.send(Bg::Report(key, r));
+                });
+            }
+            Act::Slim => {
+                let Some(s) = sess else { return };
+                self.modals.push(Modal::Confirm {
+                    title: "瘦身后继续".into(),
+                    body: vec![
+                        fit(&s.title(), 50),
+                        String::new(),
+                        "复制出一个新会话：超过 1.5k token 的工具输出换成一行说明，".into(),
+                        "其余原样保留，然后在新会话里继续。原会话不改动。".into(),
+                    ],
+                    yes: "瘦身并继续".into(),
+                    act: Act::DoSlim,
+                    sel: 1,
+                });
+            }
+            Act::DoSlim => {
+                let Some(s) = sess else { return };
+                self.modals.clear();
+                match ops::slim_copy(&s) {
+                    Ok((id, _, saved)) => {
+                        let mut ns = s.clone();
+                        ns.meta.id = id.clone();
+                        let c = ops::resume_cmd(&ns, &proj_dir);
                         let banner = format!(
-                            "teri › 把 {} 会话 {} 压缩为 {}，在 {} 新会话里继续",
+                            "teri › {} 会话 {} 瘦身为新会话 {}，省下约 {} token",
                             s.client.label(),
                             s.short_id(),
-                            human_size(text.len() as u64),
-                            to.label()
+                            &id[..8],
+                            human_tokens(saved)
                         );
                         self.run_cmd(c, banner);
                     }
-                    Err(e) => self.say(format!("生成压缩包失败：{e}"), false),
+                    Err(e) => self.say(format!("瘦身失败：{e}"), false),
                 }
             }
-            Act::PackOnly => {
-                let Some(s) = sess else { return };
+            Act::Policy => {
                 self.modals.clear();
-                match ops::write_pack(&s, &proj_dir) {
-                    Ok((path, text, n)) => self.info_with_open(
-                        "压缩包已生成",
-                        vec![
-                            format!("{}（原会话 {}）", human_size(text.len() as u64), human_size(s.size)),
-                            if n > 0 {
-                                format!("已遮盖 {n} 处疑似密钥")
-                            } else {
-                                "未发现疑似密钥".into()
-                            },
-                        ],
-                        path.display().to_string(),
-                    ),
-                    Err(e) => self.say(format!("生成失败：{e}"), false),
-                }
+                self.open_policy();
+            }
+            Act::EditPrompt => {
+                let _ = pack::prompt();
+                let ed = std::env::var("VISUAL")
+                    .or_else(|_| std::env::var("EDITOR"))
+                    .unwrap_or_else(|_| "vi".into());
+                let mut c = Command::new("sh");
+                c.arg("-c")
+                    .arg(format!("{ed} \"$1\""))
+                    .arg("sh")
+                    .arg(pack::prompt_path());
+                self.run_cmd(c, String::new());
             }
             Act::ExportMenu => {
                 let c = sess.as_ref().map(|s| s.client).unwrap_or(Client::Claude);
@@ -925,6 +1110,203 @@ impl App {
         });
     }
 
+    // ------------------------------------------------------------ pack panel
+
+    fn open_pack(&mut self, target: Option<Client>) {
+        let Some(s) = self.cur_session().cloned() else { return };
+        self.modals.clear();
+        self.modals.push(Modal::Pack(Box::new(PackView {
+            key: s.key(),
+            title: s.title(),
+            from: s.client,
+            target,
+            level: 0,
+            packs: [None, None, None],
+            loading: [true, true, false],
+            scroll: 0,
+            height: 20,
+        })));
+        let proj_dir = self.cur_project().map(|p| p.path.clone()).unwrap_or_else(|| ".".into());
+        self.busy = Some("生成压缩包…".into());
+        let tx = self.tx.clone();
+        let key = s.key();
+        let s2 = s.clone();
+        let pd = proj_dir.clone();
+        std::thread::spawn(move || match context::load(&s2) {
+            Ok(d) => {
+                for lv in [Level::Brief, Level::State] {
+                    let r = pack::build_from(&s2, &pd, lv, &d);
+                    let _ = tx.send(Bg::Pack(key.clone(), lv, r));
+                }
+            }
+            Err(e) => {
+                for lv in [Level::Brief, Level::State] {
+                    let _ = tx.send(Bg::Pack(key.clone(), lv, Err(e.clone())));
+                }
+            }
+        });
+        if pack::cached_ai(&s).is_some() {
+            self.compute_ai();
+        }
+    }
+
+    fn compute_ai(&mut self) {
+        let Some(s) = self.cur_session().cloned() else { return };
+        let Some(Modal::Pack(pv)) = self.modals.last_mut() else {
+            return;
+        };
+        pv.loading[2] = true;
+        pv.packs[2] = None;
+        let proj_dir = self.cur_project().map(|p| p.path.clone()).unwrap_or_else(|| ".".into());
+        let who = pack::summarizer(s.client).map(|c| c.label()).unwrap_or("模型");
+        self.busy = Some(format!("{who} 正在写摘要…"));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = pack::build(&s, &proj_dir, Level::Ai);
+            let _ = tx.send(Bg::Pack(s.key(), Level::Ai, r));
+        });
+    }
+
+    fn pack_enter(&mut self) {
+        let Some(Modal::Pack(pv)) = self.modals.last() else {
+            return;
+        };
+        let i = pv.level;
+        let (target, from) = (pv.target, pv.from);
+        if pv.loading[i] {
+            return;
+        }
+        let p = match &pv.packs[i] {
+            None if LEVELS[i] == Level::Ai => {
+                if pack::summarizer(from).is_none() {
+                    self.say("没找到 claude 或 codex，无法生成模型摘要", false);
+                } else {
+                    self.compute_ai();
+                }
+                return;
+            }
+            Some(Err(_)) if LEVELS[i] == Level::Ai => {
+                self.compute_ai();
+                return;
+            }
+            Some(Ok(p)) => p.clone(),
+            _ => return,
+        };
+        let Some(s) = self.cur_session().cloned() else { return };
+        let proj_dir = self.cur_project().map(|p| p.path.clone()).unwrap_or_else(|| ".".into());
+        self.modals.clear();
+        let path = match pack::write(&s, &p) {
+            Ok(x) => x,
+            Err(e) => return self.say(format!("写入压缩包失败：{e}"), false),
+        };
+        match target {
+            Some(to) => {
+                let prompt = ops::seed_prompt(s.client, to, &path, &p.text);
+                let c = ops::new_cmd(to, &proj_dir, Some(&prompt));
+                let banner = format!(
+                    "teri › 把 {} 会话 {} 压缩为 {}（{} token），在 {} 新会话里继续",
+                    s.client.label(),
+                    s.short_id(),
+                    p.level.label(),
+                    human_tokens(p.tokens),
+                    to.label()
+                );
+                self.run_cmd(c, banner);
+            }
+            None => self.info_with_open(
+                "压缩包已生成",
+                vec![
+                    format!(
+                        "{} · 约 {} token（原上下文约 {}）",
+                        p.level.label(),
+                        human_tokens(p.tokens),
+                        human_tokens(p.source_tokens)
+                    ),
+                    if p.redactions > 0 {
+                        format!("已遮盖 {} 处疑似密钥", p.redactions)
+                    } else {
+                        "未发现疑似密钥".into()
+                    },
+                ],
+                path.display().to_string(),
+            ),
+        }
+    }
+
+    // ------------------------------------------------------------ policy panel
+
+    fn open_policy(&mut self) {
+        let mut scopes = vec![];
+        if let Some(p) = self.cur_project() {
+            scopes.push(Scope::Project(p.path.clone()));
+        }
+        scopes.push(Scope::Global);
+        let codex_window = self
+            .all
+            .iter()
+            .filter(|s| s.client == Client::Codex && s.meta.window.is_some())
+            .max_by_key(|s| s.meta.last_ts)
+            .and_then(|s| s.meta.window)
+            .unwrap_or(258_400);
+        let (old, err) = match policy::read(&scopes[0]) {
+            Ok(p) => (p, None),
+            Err(e) => (Policy::default(), Some(e)),
+        };
+        self.modals.push(Modal::Policy(Box::new(PolicyView {
+            scopes,
+            scope: 0,
+            new: old.clone(),
+            old,
+            sel: 1,
+            codex_window,
+            err,
+        })));
+    }
+
+    fn policy_key(&mut self, k: KeyEvent) {
+        let Some(Modal::Policy(pv)) = self.modals.last_mut() else {
+            return;
+        };
+        match k.code {
+            KeyCode::Up | KeyCode::Char('k') => pv.sel = if pv.sel == 0 { POLICY_ROWS - 1 } else { pv.sel - 1 },
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => pv.sel = (pv.sel + 1) % POLICY_ROWS,
+            KeyCode::Left | KeyCode::Char('h') => policy_cycle(pv, -1),
+            KeyCode::Right | KeyCode::Char('l') => policy_cycle(pv, 1),
+            KeyCode::Esc | KeyCode::Char('q') => {
+                let dirty = pv.old != pv.new;
+                self.modals.pop();
+                if dirty {
+                    self.say("改动没有保存", false);
+                }
+            }
+            KeyCode::Enter => {
+                if pv.sel == POLICY_ROWS - 1 {
+                    self.act(Act::EditPrompt);
+                    return;
+                }
+                if pv.old == pv.new {
+                    self.modals.pop();
+                    return;
+                }
+                let scope = pv.scopes[pv.scope].clone();
+                match policy::write(&scope, &pv.old, &pv.new) {
+                    Ok(files) => {
+                        pv.old = pv.new.clone();
+                        pv.err = None;
+                        let names: Vec<String> = files.iter().map(|f| tilde(&f.display().to_string())).collect();
+                        let mut msg = format!("已保存（{}），原文件已备份：{}", scope.label(), names.join("、"));
+                        if pv.new.codex_hooks {
+                            msg.push_str("。Codex 钩子首次运行前要在 Codex 里用 /hooks 信任");
+                        }
+                        self.say(msg, true);
+                    }
+                    Err(e) => pv.err = Some(e),
+                }
+            }
+            _ => {}
+        }
+    }
+
     // ------------------------------------------------------------ keys
 
     fn key(&mut self, k: KeyEvent) {
@@ -1004,6 +1386,8 @@ impl App {
             KeyCode::Char('a') if self.focus == Focus::Sessions => self.act(Act::Archive),
             KeyCode::Char('e') if self.focus == Focus::Sessions => self.act(Act::ExportMenu),
             KeyCode::Char('c') if self.focus == Focus::Sessions => self.act(Act::Resume),
+            KeyCode::Char('i') if self.focus == Focus::Sessions => self.act(Act::Analyze),
+            KeyCode::Char('z') if self.focus == Focus::Sessions => self.act(Act::PackOnly),
             KeyCode::Char('t') if self.focus == Focus::Sessions => {
                 if let Some(s) = self.cur_session() {
                     let o = s.client.other();
@@ -1044,6 +1428,48 @@ impl App {
         match m {
             Modal::Help => {
                 self.modals.pop();
+            }
+            Modal::Policy(_) => self.policy_key(k),
+            Modal::Text { lines, scroll, .. } => {
+                let max = lines.len().saturating_sub(5);
+                match k.code {
+                    KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(max),
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(15),
+                    KeyCode::PageDown | KeyCode::Char(' ') => *scroll = (*scroll + 15).min(max),
+                    KeyCode::Home => *scroll = 0,
+                    KeyCode::End => *scroll = max,
+                    _ => {
+                        self.modals.pop();
+                    }
+                }
+            }
+            Modal::Pack(pv) => {
+                let page = pv.height.saturating_sub(2).max(1);
+                match k.code {
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        pv.level = (pv.level + 2) % 3;
+                        pv.scroll = 0;
+                    }
+                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+                        pv.level = (pv.level + 1) % 3;
+                        pv.scroll = 0;
+                    }
+                    KeyCode::Char(c @ '1'..='3') => {
+                        pv.level = c as usize - '1' as usize;
+                        pv.scroll = 0;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => pv.scroll = pv.scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => pv.scroll += 1,
+                    KeyCode::PageUp => pv.scroll = pv.scroll.saturating_sub(page),
+                    KeyCode::PageDown | KeyCode::Char(' ') => pv.scroll += page,
+                    KeyCode::Home => pv.scroll = 0,
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.modals.pop();
+                    }
+                    KeyCode::Enter => self.pack_enter(),
+                    _ => {}
+                }
             }
             Modal::Menu { items, sel, .. }
             | Modal::Info {
@@ -1137,6 +1563,47 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('p') => {
+                let i = v.current();
+                if let Some(m) = v.msgs.get(i).cloned() {
+                    if matches!(m.kind.as_str(), "compact_mark") {
+                        return;
+                    }
+                    match pins::toggle(&v.sess, &m.role, m.ts, &m.text) {
+                        Ok(on) => {
+                            let fp = msg_fp(&m);
+                            if on {
+                                v.pinned.insert(fp);
+                            } else {
+                                v.pinned.remove(&fp);
+                            }
+                            v.anchor = Some(cur as f64 / v.lines.len().max(1) as f64);
+                            v.width = 0;
+                            self.say(
+                                if on {
+                                    "已钉住：以后的压缩包和压缩钩子都会保留这条"
+                                } else {
+                                    "已取消钉住"
+                                },
+                                true,
+                            );
+                        }
+                        Err(e) => self.say(format!("钉住失败：{e}"), false),
+                    }
+                }
+            }
+            KeyCode::Char('n') => {
+                let i = v.current() + 1;
+                if let Some(&s) = v.starts.get(i) {
+                    v.scroll = s.min(max);
+                }
+            }
+            KeyCode::Char('N') => {
+                let i = v.current();
+                if i > 0 {
+                    v.scroll = v.starts[i - 1].min(max);
+                }
+            }
             KeyCode::Enter => {
                 self.viewer = None;
                 self.session_menu();
@@ -1166,7 +1633,7 @@ impl App {
             self.draw_preview(f, prev);
         }
         self.draw_footer(f, foot);
-        if let Some(m) = self.modals.last() {
+        if let Some(m) = self.modals.last_mut() {
             draw_modal(f, m, area);
         }
         self.draw_toast(f, area);
@@ -1353,6 +1820,19 @@ impl App {
                         Line::from(Span::styled(format!("{}", s.meta.msgs), Style::new().fg(ACCENT)))
                             .alignment(Alignment::Right),
                     ),
+                    {
+                        let (g, c) = gauge(s, 5);
+                        let mut sp = vec![Span::styled(g, Style::new().fg(c))];
+                        if s.meta.compactions > 0 {
+                            sp.push(Span::styled(
+                                format!(" ⟳{}", s.meta.compactions.min(9)),
+                                Style::new().fg(MAGENTA),
+                            ));
+                        } else {
+                            sp.push(Span::raw("   "));
+                        }
+                        Cell::from(Line::from(sp))
+                    },
                     Cell::from(Span::styled(ago(s.meta.last_ts, now), Style::new().fg(MUTED))),
                     Cell::from(
                         Line::from(Span::styled(human_size(s.size), Style::new().fg(MUTED)))
@@ -1368,7 +1848,7 @@ impl App {
                 })
             })
             .collect();
-        let header = Row::new(vec!["", "标题", "消息", "更新", "大小", ""])
+        let header = Row::new(vec!["", "标题", "消息", "上下文", "更新", "大小", ""])
             .style(Style::new().fg(MUTED).add_modifier(Modifier::UNDERLINED));
         let t = Table::new(
             rows,
@@ -1376,6 +1856,7 @@ impl App {
                 Constraint::Length(4),
                 Constraint::Min(10),
                 Constraint::Length(5),
+                Constraint::Length(13),
                 Constraint::Length(12),
                 Constraint::Length(8),
                 Constraint::Length(1),
@@ -1435,13 +1916,27 @@ impl App {
             format!("· {} 次工具 ", s.meta.tools),
             Style::new().fg(MUTED),
         ));
+        if s.meta.ctx > 0 {
+            let w = context::window_for(s.client, s.meta.window, s.meta.max_ctx);
+            let (_, c) = gauge(&s, 1);
+            t.push(Span::styled(
+                format!("· 上下文 {}/{} ", human_tokens(s.meta.ctx), human_tokens(w)),
+                Style::new().fg(c),
+            ));
+        }
+        if s.meta.compactions > 0 {
+            t.push(Span::styled(
+                format!("· 压缩 {} 次 ", s.meta.compactions),
+                Style::new().fg(MAGENTA),
+            ));
+        }
         t.push(arch_glyph(s.arch));
         t.push(Span::styled(format!(" {}", arch_text(s.arch)), Style::new().fg(MUTED)));
         let block = boxed(t, false);
         let inner = block.inner(a);
         f.render_widget(block, a);
         let msgs = self.preview.as_ref().map(|p| p.2.clone()).unwrap_or_default();
-        let (lines, _) = msg_lines(s.client, &msgs, inner.width as usize, 12);
+        let (lines, _, _) = msg_lines(s.client, &msgs, inner.width as usize, 12, &HashSet::new());
         let h = inner.height as usize;
         let start = lines.len().saturating_sub(h + 1);
         let mut shown: Vec<Line> = lines[start..].to_vec();
@@ -1471,9 +1966,10 @@ impl App {
         f.render_widget(block, a);
         let w = inner.width as usize;
         if v.width != w {
-            let (l, u) = msg_lines(v.client, &v.msgs, w, usize::MAX);
+            let (l, u, st) = msg_lines(v.client, &v.msgs, w, usize::MAX, &v.pinned);
             v.lines = l;
             v.users = u;
+            v.starts = st;
             v.width = w;
         }
         v.height = inner.height as usize;
@@ -1486,7 +1982,25 @@ impl App {
             };
         }
         v.scroll = v.scroll.min(max);
-        let shown: Vec<Line> = v.lines.iter().skip(v.scroll).take(v.height).cloned().collect();
+        let cur = v.current();
+        let mark = v.starts.get(cur).copied();
+        let shown: Vec<Line> = v
+            .lines
+            .iter()
+            .enumerate()
+            .skip(v.scroll)
+            .take(v.height)
+            .map(|(i, l)| {
+                if Some(i) == mark {
+                    // the message `p` acts on
+                    let mut l = l.clone();
+                    l.spans.insert(0, Span::styled("▸ ", Style::new().fg(ACCENT)));
+                    l
+                } else {
+                    l.clone()
+                }
+            })
+            .collect();
         f.render_widget(Paragraph::new(shown), inner);
         if v.lines.len() > v.height {
             let mut sb = ScrollbarState::new(max).position(v.scroll);
@@ -1524,6 +2038,9 @@ impl App {
         let keys: Vec<(&str, &str)> = if let Some(m) = self.modals.last() {
             match m {
                 Modal::Confirm { .. } => vec![("←→", "选择"), ("⏎", "确定"), ("Esc", "取消")],
+                Modal::Pack(_) => vec![("←→", "级别"), ("↑↓", "滚动"), ("⏎", "生成 / 使用"), ("Esc", "取消")],
+                Modal::Policy(_) => vec![("↑↓", "选择"), ("←→", "修改"), ("⏎", "保存"), ("Esc", "放弃")],
+                Modal::Text { .. } => vec![("↑↓", "滚动"), ("PgUp/PgDn", "翻页"), ("Esc", "关闭")],
                 _ => vec![("↑↓", "选择"), ("⏎/→", "确定"), ("Esc/←", "返回")],
             }
         } else if self.viewer.is_some() {
@@ -1532,6 +2049,8 @@ impl App {
                 ("←→", "上/下一轮提问"),
                 ("PgUp/PgDn", "翻页"),
                 ("t", "工具调用"),
+                ("p", "钉住"),
+                ("n/N", "下/上一条"),
                 ("⏎", "操作"),
                 ("Esc", "返回"),
             ]
@@ -1605,6 +2124,338 @@ impl App {
     }
 }
 
+fn tri(v: Option<bool>) -> String {
+    match v {
+        None => "默认".into(),
+        Some(true) => "开".into(),
+        Some(false) => "关".into(),
+    }
+}
+
+fn pct_label(v: Option<u8>) -> String {
+    v.map(|p| format!("{p}%")).unwrap_or_else(|| "默认".into())
+}
+
+fn cycle<T: Clone + PartialEq>(opts: &[T], cur: &T, dir: i32) -> T {
+    let n = opts.len() as i32;
+    let i = opts.iter().position(|o| o == cur).map(|i| i as i32).unwrap_or(0);
+    opts[((i + dir).rem_euclid(n)) as usize].clone()
+}
+
+const PCTS: [Option<u8>; 6] = [None, Some(50), Some(60), Some(70), Some(80), Some(90)];
+
+fn policy_cycle(pv: &mut PolicyView, dir: i32) {
+    let p = &mut pv.new;
+    match pv.sel {
+        0 => {
+            if pv.scopes.len() > 1 {
+                pv.scope = (pv.scope + 1) % pv.scopes.len();
+                match policy::read(&pv.scopes[pv.scope]) {
+                    Ok(x) => {
+                        pv.old = x.clone();
+                        pv.new = x;
+                        pv.err = None;
+                    }
+                    Err(e) => {
+                        pv.old = Policy::default();
+                        pv.new = Policy::default();
+                        pv.err = Some(e);
+                    }
+                }
+            }
+        }
+        1 => p.claude_auto = cycle(&[None, Some(true), Some(false)], &p.claude_auto, dir),
+        2 => p.claude_pct = cycle(&PCTS, &p.claude_pct, dir),
+        3 => p.claude_hooks = !p.claude_hooks,
+        4 => {
+            let w = pv.codex_window;
+            let mut opts: Vec<Option<u64>> = vec![None];
+            opts.extend([50u64, 60, 70, 80, 90].iter().map(|x| Some(w * x / 100)));
+            if !opts.contains(&p.codex_limit) {
+                opts.push(p.codex_limit);
+            }
+            p.codex_limit = cycle(&opts, &p.codex_limit, dir);
+        }
+        5 => p.codex_prompt = !p.codex_prompt,
+        6 => p.codex_hooks = !p.codex_hooks,
+        7 => p.opencode_auto = cycle(&[None, Some(true), Some(false)], &p.opencode_auto, dir),
+        8 => {
+            let mut opts = PCTS.to_vec();
+            if !opts.contains(&p.opencode_pct) {
+                opts.push(p.opencode_pct);
+            }
+            p.opencode_pct = cycle(&opts, &p.opencode_pct, dir);
+        }
+        _ => {}
+    }
+}
+
+/// (label, value, hint, changed)
+fn policy_rows(pv: &PolicyView) -> Vec<(String, String, String, bool)> {
+    let (o, n) = (&pv.old, &pv.new);
+    let codex = |v: Option<u64>| match v {
+        None => "默认".to_string(),
+        Some(t) => format!("{}（窗口的 {}%）", human_tokens(t), t * 100 / pv.codex_window.max(1)),
+    };
+    let on = |b: bool, yes: &str, no: &str| if b { yes.to_string() } else { no.to_string() };
+    vec![
+        (
+            "范围".into(),
+            pv.scopes[pv.scope].label(),
+            match &pv.scopes[pv.scope] {
+                Scope::Project(p) => tilde(p),
+                Scope::Global => "所有项目".into(),
+            },
+            false,
+        ),
+        (
+            "Claude 自动压缩".into(),
+            tri(n.claude_auto),
+            "autoCompactEnabled".into(),
+            o.claude_auto != n.claude_auto,
+        ),
+        (
+            "Claude 触发点".into(),
+            pct_label(n.claude_pct),
+            "自动压缩窗口的百分比".into(),
+            o.claude_pct != n.claude_pct,
+        ),
+        (
+            "Claude 压缩钩子".into(),
+            on(n.claude_hooks, "已安装", "未安装"),
+            "快照 + 统一提示词 + 压缩后补回钉住内容".into(),
+            o.claude_hooks != n.claude_hooks,
+        ),
+        (
+            "Codex 触发阈值".into(),
+            codex(n.codex_limit),
+            format!("窗口 {}", human_tokens(pv.codex_window)),
+            o.codex_limit != n.codex_limit,
+        ),
+        (
+            "Codex 统一提示词".into(),
+            on(n.codex_prompt, "使用", "不使用"),
+            "experimental_compact_prompt_file".into(),
+            o.codex_prompt != n.codex_prompt,
+        ),
+        (
+            "Codex 压缩钩子".into(),
+            on(n.codex_hooks, "已安装", "未安装"),
+            "快照 + 压缩后补回；需在 Codex 里 /hooks 信任".into(),
+            o.codex_hooks != n.codex_hooks,
+        ),
+        (
+            "OpenCode 自动压缩".into(),
+            tri(n.opencode_auto),
+            "compaction.auto".into(),
+            o.opencode_auto != n.opencode_auto,
+        ),
+        (
+            "OpenCode 触发点".into(),
+            pct_label(n.opencode_pct),
+            "写成 compaction.buffer".into(),
+            o.opencode_pct != n.opencode_pct,
+        ),
+        (
+            "编辑统一压缩提示词".into(),
+            "⏎".into(),
+            tilde(&pack::prompt_path().display().to_string()),
+            false,
+        ),
+    ]
+}
+
+fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
+    let r = big_rect(area);
+    f.render_widget(Clear, r);
+    let title = match pv.target {
+        Some(to) if to == pv.from => format!("压缩后开新的 {} 会话 · {}", to.label(), fit(&pv.title, 36)),
+        Some(to) => format!("压缩后转到 {} 继续 · {}", to.label(), fit(&pv.title, 36)),
+        None => format!("生成压缩包 · {}", fit(&pv.title, 40)),
+    };
+    let b = modal_block(&title);
+    let inner = b.inner(r).inner(Margin {
+        vertical: 0,
+        horizontal: 1,
+    });
+    f.render_widget(b, r);
+    let [tabs, stats, sep, body] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Min(3),
+    ])
+    .areas(inner);
+    let mut t = vec![];
+    for (i, lv) in LEVELS.iter().enumerate() {
+        let size = if pv.loading[i] {
+            "…".to_string()
+        } else {
+            match &pv.packs[i] {
+                Some(Ok(p)) => human_tokens(p.tokens),
+                Some(Err(_)) => "失败".into(),
+                None => "未生成".into(),
+            }
+        };
+        let txt = format!(" {} · {size} ", lv.label());
+        t.push(if i == pv.level {
+            Span::styled(txt, Style::new().fg(Color::Rgb(24, 24, 37)).bg(ACCENT).bold())
+        } else {
+            Span::styled(txt, Style::new().fg(MUTED))
+        });
+        t.push(Span::raw("  "));
+    }
+    f.render_widget(Paragraph::new(Line::from(t)), tabs);
+    let lv = LEVELS[pv.level];
+    let mut st = vec![Line::styled(
+        format!("{}：{}", lv.label(), lv.hint()),
+        Style::new().fg(MUTED),
+    )];
+    if let Some(Ok(p)) = &pv.packs[pv.level] {
+        let ratio = if p.source_tokens > 0 {
+            format!(
+                "（约为原来的 {:.1}%）",
+                p.tokens as f64 * 100.0 / p.source_tokens as f64
+            )
+        } else {
+            String::new()
+        };
+        let mut l = vec![Span::styled(
+            format!(
+                "原上下文约 {} → 约 {} token{ratio}",
+                human_tokens(p.source_tokens),
+                human_tokens(p.tokens)
+            ),
+            Style::new().fg(GREEN),
+        )];
+        if p.native_summary {
+            l.push(Span::styled("  · 用了原生压缩摘要", Style::new().fg(MAGENTA)));
+        }
+        if p.redactions > 0 {
+            l.push(Span::styled(
+                format!("  · 已遮盖 {} 处密钥", p.redactions),
+                Style::new().fg(YELLOW),
+            ));
+        }
+        st.push(Line::from(l));
+    }
+    f.render_widget(Paragraph::new(st), stats);
+    f.render_widget(
+        Paragraph::new(Line::styled("─".repeat(sep.width as usize), Style::new().fg(BORDER))),
+        sep,
+    );
+    pv.height = body.height as usize;
+    let w = body.width as usize;
+    let text: Vec<String> = if pv.loading[pv.level] {
+        vec![String::new(), "生成中…".into()]
+    } else {
+        match &pv.packs[pv.level] {
+            Some(Ok(p)) => wrap(&p.text, w.saturating_sub(1)),
+            Some(Err(e)) => {
+                let mut v = vec![String::new(), format!("生成失败：{e}")];
+                if lv == Level::Ai {
+                    v.push(String::new());
+                    v.push("按 ⏎ 重试".into());
+                }
+                v
+            }
+            None => {
+                let who = pack::summarizer(pv.from)
+                    .map(|c| c.label())
+                    .unwrap_or("（未找到 claude / codex）");
+                vec![
+                    String::new(),
+                    format!("按 ⏎ 用 {who} 在后台写一份交接摘要。"),
+                    String::new(),
+                    "会调用你自己的命令行工具（无工具、不保存会话），消耗少量额度；".into(),
+                    "结果按会话缓存，会话没有新内容时不会重复生成。".into(),
+                    format!("提示词：{}", tilde(&pack::prompt_path().display().to_string())),
+                ]
+            }
+        }
+    };
+    let max = text.len().saturating_sub(pv.height);
+    pv.scroll = pv.scroll.min(max);
+    let out: Vec<Line> = text
+        .into_iter()
+        .skip(pv.scroll)
+        .take(pv.height)
+        .map(|l| {
+            let st = if l.starts_with('#') {
+                Style::new().fg(ACCENT).bold()
+            } else if l.starts_with('>') {
+                Style::new().fg(MUTED)
+            } else {
+                Style::new().fg(TEXT)
+            };
+            Line::styled(l, st)
+        })
+        .collect();
+    f.render_widget(Paragraph::new(out), body);
+}
+
+fn draw_policy(f: &mut Frame, pv: &PolicyView, area: Rect) {
+    let rows = policy_rows(pv);
+    let lw = rows.iter().map(|r| str_width(&r.0)).max().unwrap_or(10) + 2;
+    let vw = rows.iter().map(|r| str_width(&r.1)).max().unwrap_or(6) + 7;
+    let hw = rows.iter().map(|r| str_width(&r.2)).max().unwrap_or(10);
+    let w = (lw + vw + hw + 8) as u16;
+    let h = rows.len() as u16 + 8;
+    let r = centered(area, w.max(60), h);
+    f.render_widget(Clear, r);
+    let dirty = pv.old != pv.new;
+    let b = modal_block(if dirty {
+        "压缩策略 · 有未保存的改动"
+    } else {
+        "压缩策略"
+    });
+    let inner = b.inner(r);
+    f.render_widget(b, r);
+    let mut out = vec![];
+    for (i, (label, val, hint, changed)) in rows.iter().enumerate() {
+        let on = i == pv.sel;
+        let bg = if on { BG_SEL } else { Color::Reset };
+        let v = if i == POLICY_ROWS - 1 {
+            format!("  {val}  ")
+        } else {
+            format!("‹ {val} ›")
+        };
+        let pad_l = lw.saturating_sub(str_width(label));
+        let pad_v = vw.saturating_sub(str_width(&v) + 2);
+        out.push(Line::from(vec![
+            Span::styled(if on { "▌" } else { " " }, Style::new().fg(ACCENT).bg(bg)),
+            Span::styled(
+                format!(" {label}{}", " ".repeat(pad_l)),
+                Style::new().fg(if on { Color::White } else { TEXT }).bg(bg),
+            ),
+            Span::styled(
+                v,
+                Style::new()
+                    .fg(if *changed { YELLOW } else { ACCENT })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}{}", if *changed { " *" } else { "  " }, " ".repeat(pad_v)),
+                Style::new().fg(YELLOW).bg(bg),
+            ),
+            Span::styled(hint.clone(), Style::new().fg(MUTED).bg(bg)),
+        ]));
+        if i == 0 || i == 3 || i == 6 || i == 8 {
+            out.push(Line::default());
+        }
+    }
+    if let Some(e) = &pv.err {
+        out.push(Line::styled(format!(" {e}"), Style::new().fg(RED)));
+    } else {
+        out.push(Line::styled(
+            " ←→ 修改 · ⏎ 保存（写入前备份原文件）· Esc 放弃",
+            Style::new().fg(MUTED),
+        ));
+    }
+    f.render_widget(Paragraph::new(out), inner);
+}
+
 fn tilde(p: &str) -> String {
     let h = home().to_string_lossy().into_owned();
     if within(p, &h) && h != "/" {
@@ -1676,8 +2527,59 @@ fn menu_lines(items: &[Item], sel: usize, w: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn draw_modal(f: &mut Frame, m: &Modal, area: Rect) {
+fn big_rect(area: Rect) -> Rect {
+    let w = (area.width as u32 * 9 / 10).clamp(40, 130) as u16;
+    let h = area.height.saturating_sub(4).max(10);
+    centered(area, w, h)
+}
+
+fn report_line(l: &str) -> Line<'static> {
+    if l.is_empty() {
+        return Line::default();
+    }
+    if !l.starts_with(' ') {
+        return Line::styled(format!(" {l}"), Style::new().fg(ACCENT).bold());
+    }
+    // colour the bar part of "  ████░░  42%  …"
+    let t = l.trim_start();
+    if t.starts_with('█') || t.starts_with('░') {
+        let end = t.find(|c| c != '█' && c != '░').unwrap_or(t.len());
+        let (b, rest) = t.split_at(end);
+        let full = b.chars().take_while(|c| *c == '█').collect::<String>();
+        let empty = &b[full.len()..];
+        return Line::from(vec![
+            Span::raw("   "),
+            Span::styled(full, Style::new().fg(GREEN)),
+            Span::styled(empty.to_string(), Style::new().fg(BORDER)),
+            Span::styled(rest.to_string(), Style::new().fg(TEXT)),
+        ]);
+    }
+    Line::styled(format!(" {l}"), Style::new().fg(TEXT))
+}
+
+fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
     match m {
+        Modal::Text {
+            title, lines, scroll, ..
+        } => {
+            let r = big_rect(area);
+            f.render_widget(Clear, r);
+            let b = modal_block(title);
+            let inner = b.inner(r).inner(Margin {
+                vertical: 0,
+                horizontal: 1,
+            });
+            f.render_widget(b, r);
+            let out: Vec<Line> = lines
+                .iter()
+                .skip(*scroll)
+                .take(inner.height as usize)
+                .map(|l| report_line(l))
+                .collect();
+            f.render_widget(Paragraph::new(out), inner);
+        }
+        Modal::Pack(pv) => draw_pack(f, pv, area),
+        Modal::Policy(pv) => draw_policy(f, pv, area),
         Modal::Menu { title, items, sel } => {
             let w = items
                 .iter()
@@ -1761,6 +2663,9 @@ fn draw_modal(f: &mut Frame, m: &Modal, area: Rect) {
                 ("/", "搜索会话标题和 ID"),
                 ("c", "继续选中的会话"),
                 ("t", "压缩后转到另一个产品继续"),
+                ("z", "生成压缩包（L1 / L2 / L3）"),
+                ("i", "上下文分析"),
+                ("p", "全文里：钉住当前消息，压缩时必定保留"),
                 ("e", "导出"),
                 ("a", "立即归档"),
                 ("d", "删除（先归档）"),
@@ -1770,6 +2675,7 @@ fn draw_modal(f: &mut Frame, m: &Modal, area: Rect) {
                 ("", ""),
                 ("●", "已归档    ◐ 有新内容未归档"),
                 ("○", "未归档    ◌ 原文件已不在，仅剩归档"),
+                ("▰▱", "上下文用量    ⟳n 已原生压缩 n 次"),
             ];
             let r = centered(area, 60, rows.len() as u16 + 2);
             f.render_widget(Clear, r);

@@ -94,6 +94,20 @@ pub fn is_context_text(t: &str) -> bool {
     .any(|p| t.starts_with(p))
 }
 
+/// "自动压缩 · 压缩前 352k tokens"
+pub fn compact_mark_text(trigger: Option<&str>, pre: Option<u64>) -> String {
+    let t = match trigger {
+        Some("manual") => "手动压缩",
+        Some("auto") => "自动压缩",
+        Some(x) if !x.is_empty() => x,
+        _ => "压缩",
+    };
+    match pre {
+        Some(n) => format!("{t} · 压缩前 {} tokens", crate::util::human_tokens(n)),
+        None => t.to_string(),
+    }
+}
+
 pub fn parse(client: &str, v: &Value, lim: Limits) -> Parsed {
     match client {
         "claude" => claude(v, lim),
@@ -105,6 +119,17 @@ pub fn parse(client: &str, v: &Value, lim: Limits) -> Parsed {
 pub fn claude(v: &Value, lim: Limits) -> Parsed {
     let t = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
     let mut p = match t {
+        "user" if v["isCompactSummary"].as_bool() == Some(true) => {
+            let mut p = blank("system", "compaction");
+            p.text = content_text(&v["message"]["content"]);
+            p
+        }
+        "system" if v["subtype"] == "compact_boundary" => {
+            let m = &v["compactMetadata"];
+            let mut p = blank("system", "compact_mark");
+            p.text = compact_mark_text(m["trigger"].as_str(), m["preTokens"].as_u64());
+            p
+        }
         "user" | "assistant" => {
             let msg = &v["message"];
             let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or(t).to_string();
@@ -256,6 +281,14 @@ pub fn codex(v: &Value, lim: Limits) -> Parsed {
             }
             _ => blank("system", "meta"),
         },
+        "compacted" => {
+            let mut p = blank("system", "compaction");
+            p.text = pl["message"].as_str().unwrap_or("").to_string();
+            if p.text.trim().is_empty() {
+                p.text = "（Codex 远端压缩：摘要已加密，这里没有可读的文字）".into();
+            }
+            p
+        }
         "event_msg" => {
             if pt.contains("goal") {
                 let mut p = blank("system", "provider_state");
@@ -291,6 +324,11 @@ pub fn opencode(v: &Value, lim: Limits) -> Parsed {
                 "user" if !is_context_text(&text) => {
                     let mut p = blank("user", "message");
                     p.text = trunc(&text, lim.msg);
+                    p
+                }
+                "compaction" if m["status"] == "completed" => {
+                    let mut p = blank("system", "compaction");
+                    p.text = m["summary"].as_str().unwrap_or("").to_string();
                     p
                 }
                 "user" | "synthetic" | "system" => {

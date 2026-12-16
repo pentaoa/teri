@@ -633,3 +633,44 @@ mod tests {
         assert_eq!(urldec(&urlenc("host-a/codex/01a2 x/é")), "host-a/codex/01a2 x/é");
     }
 }
+
+/// Rough token estimate without a tokenizer: CJK and other wide characters cost about
+/// one token each, everything else about four bytes per token.
+pub fn est_tokens(s: &str) -> u64 {
+    let (mut wide, mut narrow) = (0u64, 0u64);
+    for c in s.chars() {
+        if (c as u32) < 0x2E80 {
+            narrow += c.len_utf8() as u64;
+        } else {
+            wide += 1;
+        }
+    }
+    wide + narrow.div_ceil(4)
+}
+
+/// 1234 → "1.2k", 1_250_000 → "1.25M".
+pub fn human_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        let s = format!("{:.2}", n as f64 / 1e6);
+        format!("{}M", s.trim_end_matches('0').trim_end_matches('.'))
+    } else if n >= 10_000 {
+        format!("{}k", (n + 500) / 1000)
+    } else if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+    #[test]
+    fn estimates() {
+        assert_eq!(est_tokens("abcdefgh"), 2);
+        assert_eq!(est_tokens("上下文"), 3);
+        assert_eq!(human_tokens(181_486), "181k");
+        assert_eq!(human_tokens(1_000_000), "1M");
+        assert_eq!(human_tokens(2_500), "2.5k");
+    }
+}

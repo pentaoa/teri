@@ -32,6 +32,8 @@ Sessions without a single prompt are not listed.
 
 - ↑ ↓ scroll one line; PgUp / PgDn scroll a page; Home / End jump to the start or end.
 - ← → jump to the previous or next prompt. The bottom-right corner shows which turn you are on.
+- `n` / `N` jump to the next / previous message; the current one is marked ▸. Press `p` to pin it: pinned messages are kept verbatim in every pack, and the compaction hooks put them back after compaction.
+- A native compaction shows as a magenta divider (trigger and tokens before) followed by "⟳ compaction summary".
 - `t` or Tab shows or hides tool calls, tool output and reasoning summaries, and keeps your place.
 - Enter opens the session's action menu; Esc goes back to the list.
 
@@ -51,9 +53,56 @@ When a session has grown too long, or you want to continue in the other product:
 | Compress and start a new session in the same product | Same product; the new session carries only the compressed context |
 | Pack only | Writes the file without starting a session. You can open it in your pager |
 
-A handoff pack holds the project directory, the Git state, the path of the original session file, the first two prompts, and as many recent turns as fit in about 100 KB. Tool output is dropped and secrets are masked. The new session first sums up the goal, progress and next step, then waits for you to confirm before it changes anything.
+Each of these opens a preview first. ← → switch between three levels and show tokens before and after; ↑ ↓ scroll; Enter uses it.
 
-Packs are saved in `~/.local/share/teri/packs/`. Each file name has the time, the client and the first eight characters of the session id.
+| Level | Content | Good for |
+| --- | --- | --- |
+| L1 Trimmed conversation | The native compaction summary (if any) plus the conversation since. One line per tool call, errors kept. About 30k tokens | Letting the new session see the conversation as it was |
+| L2 Structured | Goal, last request, todos, files changed, commands run and their results, recent errors, Git state, and the last few turns. No model call. About 12k tokens | The default: fast and cheap |
+| L3 Model summary | `claude -p` or `codex exec` writes a hand-off from the shared compaction prompt. About 8k tokens. No tools, no saved session, cached | Very long or messy sessions |
+
+Every level puts pinned content first, includes the path of the original session file (the new session can read it for detail) and masks secrets. The new session first sums up the goal, progress and next step, then waits for you to confirm before it changes anything.
+
+Packs are saved in `~/.local/share/teri/packs/`. Each file name has the time, the client, the first eight characters of the session id and the level.
+
+## Context analysis
+
+Press `i` on a session (or pick "Context analysis" in the menu):
+
+- Current context use and window. For sessions already compacted, only content after the last compaction counts.
+- Make-up: tool output, tool calls, thinking, replies, your prompts, injected instructions, compaction summaries.
+- Tool output split by tool, and the largest items.
+- Possible savings: files read several times, huge tool outputs.
+
+`teri ctx <session-id>` prints the same, plus the compaction history.
+
+## Slim and continue
+
+For when the context is mostly old tool output: teri copies the session into a new one in which every tool output over 1.5k tokens becomes a one-line note (keeping a short head), leaves everything else as it was, and resumes it natively. The original is untouched. Claude and Codex only, for now.
+
+## Compaction policy and hooks
+
+Project menu → "Compaction policy…". The first row picks the scope: this project or global.
+
+| Row | Written to |
+| --- | --- |
+| Claude auto-compaction / trigger | `autoCompactEnabled`, `env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` |
+| Claude compaction hooks | `PreCompact`, `SessionStart(compact)` |
+| Codex trigger | `model_auto_compact_token_limit` |
+| Codex shared prompt | `experimental_compact_prompt_file`, pointing at teri's prompt file |
+| Codex compaction hooks | `PreCompact`, `SessionStart(compact)` in `hooks.json`; approve them once with `/hooks` in Codex |
+| OpenCode auto-compaction / trigger | `compaction.auto`, `compaction.buffer` |
+
+Project scope writes `.claude/settings.local.json`, `.codex/config.toml`, `.codex/hooks.json` and `opencode.json`; global scope writes each client's user config. Before each write teri copies the file to `<name>.teri-bak-<time>`. It changes only the keys it manages and keeps your other settings and your own hooks. teri leaves OpenCode `.jsonc` files alone.
+
+What the hooks do:
+
+1. Before compaction: archive the session in full and write an L2 checkpoint to the packs folder. Claude also receives the shared compaction prompt and the pinned content as instructions for its summary.
+2. After compaction: put pins, goal, todos and changed files back into context.
+
+Each run is logged in `~/.local/share/teri/events.jsonl`. A failing hook never blocks compaction.
+
+The last row, "Edit the shared compaction prompt", opens `~/.local/share/teri/compact-prompt.md` in `$EDITOR`.
 
 ## Export
 
@@ -103,6 +152,9 @@ teri rm [dir]           remove a directory from the list
 teri ls                 projects, session counts, sessions to archive, last activity
 teri sessions [dir]     list sessions
 teri archive [--all]    archive sessions with new content (--quiet prints nothing)
+teri ctx <session-id>   context analysis and compaction history (an id prefix is enough)
+teri pack <session-id> [--level 1|2|3]   build a pack and print its path
+teri slim <session-id>  make a slimmed copy and print the new session file
 teri --version
 ```
 
@@ -115,3 +167,9 @@ teri --version
 **My Claude Code, Codex or OpenCode data is not in the default place.** teri reads `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `XDG_DATA_HOME`, the same as those tools. You can also point at the OpenCode database directly with `TERI_OPENCODE_DB`.
 
 **I want teri's data somewhere else.** Set `TERI_HOME`.
+
+**The gauge uses the wrong window.** Claude and OpenCode do not record the window size, so teri infers it from usage (over 200k means 1M). Set it with e.g. `TERI_CLAUDE_WINDOW=200k`.
+
+**Which model writes L3?** The session's own client by default (Claude or Codex for OpenCode sessions). Choose with `TERI_SUMMARIZER=claude|codex`. It runs on your own account and quota.
+
+**Why is the Codex compaction summary empty?** Recent Codex versions compact on the server and store the summary encrypted, so it cannot be read locally. L1 then falls back to the whole conversation; L2 is unaffected.

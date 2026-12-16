@@ -2,6 +2,42 @@
 
 All notable changes to teri. 中文在前，English follows each section.
 
+## v0.3.0
+
+### 中文
+
+上下文管理版本。
+
+- 上下文水位：会话列表和预览显示当前上下文占窗口的比例，以及原生压缩次数（读取 Claude 的 usage、Codex 的 `token_count`、OpenCode 的 tokens）。
+- 上下文分析（`i` / `teri ctx`）：构成、按工具拆分、最大的几条、可以省下的、压缩记录。
+- 压缩时间线：全文里显示三家的原生压缩分隔线和摘要；Claude 的压缩摘要不再被当成你的提问。
+- 分级压缩包 L1 / L2 / L3，带预览和前后 token 数（`z` / `teri pack`）：L1 从原生压缩摘要接着压，L2 从工具调用里提取结构化状态，L3 用你自己的 `claude -p` / `codex exec` 写摘要并缓存。
+- 按 token 估算预算（中文不再被压得过狠），报错的工具输出会保留；压缩包在后台生成，界面不再卡顿。
+- 钉住消息（全文里按 `p`），在压缩包和压缩钩子里都会保留。
+- 瘦身后继续：复制出一个把大段工具输出换成一行说明的新会话，原生继续（Claude、Codex；`teri slim`）。
+- 压缩策略面板：按项目或全局设置三家的自动压缩和触发点，写入前备份。
+- 统一压缩提示词：同一份提示词用于 L3、Claude 压缩钩子和 Codex 的 `experimental_compact_prompt_file`。
+- 压缩钩子（Claude、Codex）：压缩前归档并留 L2 检查点，压缩后补回钉住的内容和工作状态。
+- 增量归档：只追加的会话只压缩新增部分。
+- 新环境变量：`TERI_SUMMARIZER`、`TERI_CLAUDE_WINDOW` / `TERI_CODEX_WINDOW` / `TERI_OPENCODE_WINDOW`。
+
+### English
+
+The context management release.
+
+- Context gauge: the session list and preview show context use as a share of the window, and how often the client compacted (from Claude `usage`, Codex `token_count`, OpenCode `tokens`).
+- Context analysis (`i` / `teri ctx`): make-up, per-tool split, largest items, possible savings, compaction history.
+- Compaction timeline: native compactions of all three clients appear in the reader as a divider plus summary. Claude's compaction summary is no longer counted as one of your prompts.
+- Tiered packs L1 / L2 / L3 with a preview and before/after token counts (`z` / `teri pack`). L1 continues from the native summary, L2 extracts structured state from tool calls, L3 has your own `claude -p` / `codex exec` write a cached summary.
+- Token-based budgets (Chinese sessions are no longer cut too hard) and tool outputs with errors are kept. Packs are built in the background, so the UI no longer freezes.
+- Pinned messages (`p` in the reader) survive every pack and the compaction hooks.
+- Slim and continue: a copy of the session with large tool outputs replaced by one-line notes, resumed natively (Claude, Codex; `teri slim`).
+- Compaction policy panel: auto-compaction and trigger points for all three clients, per project or global, with backups.
+- One compaction prompt shared by L3, the Claude compaction hook and Codex's `experimental_compact_prompt_file`.
+- Compaction hooks (Claude, Codex): archive and an L2 checkpoint before compaction; pins and working state put back afterwards.
+- Incremental archives: append-only sessions compress only the new part.
+- New environment variables: `TERI_SUMMARIZER`, `TERI_CLAUDE_WINDOW` / `TERI_CODEX_WINDOW` / `TERI_OPENCODE_WINDOW`.
+
 ## v0.2.0
 
 ### 中文
