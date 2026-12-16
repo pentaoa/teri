@@ -68,7 +68,7 @@ pub fn md(pins: &[Pin], label: &str) -> String {
     for p in pins {
         let who = if p.role == "user" { "你" } else { label };
         let ts = p.ts.map(local).unwrap_or_default();
-        o.push_str(&format!("### {who} · {ts}\n\n{}\n\n", p.text));
+        o.push_str(&format!("### {who}（{ts}）\n\n{}\n\n", p.text));
     }
     o
 }

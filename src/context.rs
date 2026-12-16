@@ -594,7 +594,7 @@ pub fn report(s: &Session, d: &Doc) -> Vec<String> {
         };
         let when = e.ts.map(|t| local(t)[5..16].to_string()).unwrap_or_default();
         o.push(format!(
-            "  {:>7}  {when}  {what} · {}",
+            "  {:>7}  {when}  {what}  {}",
             human_tokens(b.scaled(*n)),
             one_line(&e.text, 60)
         ));
@@ -855,7 +855,7 @@ pub fn state_md(st: &State, git: Option<String>) -> String {
             let m = match ok {
                 Some(true) => "✓",
                 Some(false) => "✗",
-                None => "·",
+                None => "?",
             };
             o.push_str(&format!("- {m} `{}`\n", c.replace('`', "'")));
         }

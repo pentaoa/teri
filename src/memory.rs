@@ -82,7 +82,7 @@ pub fn brief(all: &[Session], project: &str) -> R<(Client, String)> {
     for s in &list {
         let Ok(d) = context::load(s) else { continue };
         let mut part = format!(
-            "## {} · {}（{}）\n\n",
+            "## {}：{}（{}）\n\n",
             s.client.label(),
             one_line(&s.title(), 80),
             local(s.meta.last_ts)

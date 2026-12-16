@@ -83,7 +83,7 @@ fn entries(c: Client, d: &Doc, from: usize) -> Vec<(bool, String)> {
                 let lim = if e.k == K::User { 4_000 } else { 3_000 };
                 out.push((
                     e.k == K::User,
-                    format!("\n### {} · {ts}\n\n{}\n", label(c, e.k), trunc(e.text.trim(), lim)),
+                    format!("\n### {}（{ts}）\n\n{}\n", label(c, e.k), trunc(e.text.trim(), lim)),
                 ));
             }
             K::Call => {
@@ -150,7 +150,7 @@ fn fit(entries: &[(bool, String)], budget: u64, firsts: usize) -> (String, usize
 fn header(s: &Session, project: &str, d: &Doc, level: Level) -> String {
     let mut h = String::new();
     h.push_str(&format!(
-        "# 上下文交接 · {}\n\n",
+        "# 上下文交接：{}\n\n",
         Path::new(project)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -347,7 +347,7 @@ pub fn build_merged(list: &[Session], project: &str, target: Option<Client>) -> 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut o = format!(
-        "# 多会话合并交接 · {}\n\n",
+        "# 多会话合并交接：{}\n\n",
         if name.is_empty() { project } else { &name }
     );
     o.push_str(&format!(
@@ -362,7 +362,7 @@ pub fn build_merged(list: &[Session], project: &str, target: Option<Client>) -> 
         let d = context::load(s)?;
         let pins = pins::for_session(&s.key());
         let mut part = format!(
-            "## {}. {} · {}（{}）\n\n- 会话：{} `{}`，{} 条消息，最后更新 {}\n",
+            "## {}. {}：{}（{}）\n\n- 会话：{} `{}`，{} 条消息，最后更新 {}\n",
             i + 1,
             s.client.label(),
             one_line(&s.title(), 80),

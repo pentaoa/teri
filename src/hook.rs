@@ -205,7 +205,7 @@ pub fn statusline() -> R<()> {
         out.push_str(&format!(" \x1b[35m⟳{compactions}\x1b[0m"));
     }
     if pct >= warn {
-        out.push_str(" \x1b[33m· 快到压缩点了：可以在 teri 里按 z 交接，或 p 钉住要保留的内容\x1b[0m");
+        out.push_str(" \x1b[33m快到压缩点了：可以在 teri 里按 z 交接，或 p 钉住要保留的内容\x1b[0m");
     }
     println!("{out}");
     Ok(())

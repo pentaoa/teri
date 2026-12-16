@@ -258,17 +258,17 @@ pub fn markdown(s: &Session, tools: bool) -> R<String> {
         let ts = m.ts.map(local).unwrap_or_default();
         match m.kind.as_str() {
             "tool_call" => o.push_str(&format!(
-                "**⚙ {}** · {ts}\n\n{}\n\n",
+                "**⚙ {}**（{ts}）\n\n{}\n\n",
                 role_label(s.client, m),
                 fence(&m.text)
             )),
             "tool_result" => o.push_str(&format!(
-                "<details><summary>工具输出 · {ts}</summary>\n\n{}\n\n</details>\n\n",
+                "<details><summary>工具输出（{ts}）</summary>\n\n{}\n\n</details>\n\n",
                 fence(&m.text)
             )),
-            "reasoning" => o.push_str(&format!("> *思考* · {ts}\n>\n> {}\n\n", m.text.replace('\n', "\n> "))),
+            "reasoning" => o.push_str(&format!("> *思考*（{ts}）\n>\n> {}\n\n", m.text.replace('\n', "\n> "))),
             _ => o.push_str(&format!(
-                "### {} · {ts}\n\n{}\n\n",
+                "### {}（{ts}）\n\n{}\n\n",
                 role_label(s.client, m),
                 m.text.trim()
             )),
@@ -326,8 +326,8 @@ impl ExportKind {
     }
     pub fn label(self) -> &'static str {
         match self {
-            ExportKind::Chat => "Markdown · 只含对话",
-            ExportKind::Full => "Markdown · 含工具调用和输出",
+            ExportKind::Chat => "Markdown（只含对话）",
+            ExportKind::Full => "Markdown（含工具调用和输出）",
             ExportKind::Raw => "原始 JSONL（可原生恢复）",
             ExportKind::Pack => "压缩交接包（给另一个模型读）",
         }

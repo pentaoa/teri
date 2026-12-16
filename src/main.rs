@@ -26,7 +26,7 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管�
   teri archive [--all] 归档当前项目（或全部项目）有新内容的会话，适合放进 cron
   teri ctx <会话ID>    上下文分析：用量、构成、压缩记录、能省下的
   teri slim <会话ID>   瘦身：复制出一个大段工具输出换成一行说明的新会话
-  teri pack <会话ID>... [--level 1|2|3]
+  teri pack <会话ID>... [--level 1/2/3]
                        给多个 ID 时合并成一个交接包
                        生成压缩包，打印路径（3 = 调用 claude / codex 写摘要）
   teri fork <会话ID> [--turn N]
@@ -44,9 +44,9 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管�
   teri prune --days N [--all] [--yes]
                        清理：把 N 天没动过的会话完整归档后从原位置删除（默认只列出，--yes 才执行）
   teri statusline      Claude 状态栏：上下文水位、压缩次数、快满时提醒（由压缩策略面板安装）
-  teri help | version
+  teri help / version
 
-界面里：↑↓ 选择 · → 进入 · ← 返回 · ⏎ 操作菜单 · Esc 返回/退出 · ? 帮助
+界面里：↑↓ 选择，→ 进入，← 返回，⏎ 操作菜单，Esc 返回或退出，? 帮助
 
 数据：~/.local/share/teri（项目名单、索引缓存、archive/ 归档、packs/ 压缩包）
 导出：~/teri-exports/<项目>/
@@ -215,7 +215,7 @@ fn stats_cmd(args: &Args) -> R<()> {
         roots[0].replace(&home().display().to_string(), "~")
     };
     println!(
-        "{scope} · {}\n",
+        "{scope}  {}\n",
         days.map(|d| format!("近 {d} 天")).unwrap_or_else(|| "全部时间".into())
     );
     let row = |cells: [String; 8]| {
@@ -308,7 +308,7 @@ fn stats_cmd(args: &Args) -> R<()> {
     let bars: String = row
         .iter()
         .map(|&n| {
-            let lv = ['·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+            let lv = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
             if n == 0 {
                 lv[0]
             } else {
@@ -586,7 +586,7 @@ fn sessions(args: &Args) -> R<()> {
             let w = context::window_for(s.client, s.meta.window, s.meta.max_ctx);
             format!("{:>3}%", s.meta.ctx * 100 / w.max(1))
         } else {
-            "   ·".into()
+            "    ".into()
         };
         println!(
             "{a} {:<8} {:<36}  {:>4} 条  {ctx}  {:<12} {:>8}  {}",
@@ -620,7 +620,7 @@ fn find_session(args: &Args) -> R<Session> {
 fn ctx_cmd(args: &Args) -> R<()> {
     let s = find_session(args)?;
     let d = context::load(&s)?;
-    println!("{} · {} · {}\n", s.client.label(), s.meta.id, s.title());
+    println!("{}  {}  {}\n", s.client.label(), s.meta.id, s.title());
     for l in context::report(&s, &d) {
         println!("{l}");
     }
@@ -657,7 +657,7 @@ fn pack_cmd(args: &Args) -> R<()> {
             .unwrap_or_else(|| list[0].meta.cwd.clone());
         let (text, path) = pack::build_merged(&list, &project, None)?;
         eprintln!(
-            "合并 {} 个会话 · 约 {} token",
+            "合并 {} 个会话，约 {} token",
             list.len(),
             human_tokens(est_tokens(&text))
         );
@@ -678,12 +678,12 @@ fn pack_cmd(args: &Args) -> R<()> {
     let p = pack::build(&s, &project, lv)?;
     let path = pack::write(&s, &p)?;
     eprintln!(
-        "{} · 约 {} token（原上下文约 {}）{}",
+        "{}，约 {} token（原上下文约 {}）{}",
         p.level.label(),
         human_tokens(p.tokens),
         human_tokens(p.source_tokens),
         if p.redactions > 0 {
-            format!(" · 遮盖 {} 处密钥", p.redactions)
+            format!("，遮盖 {} 处密钥", p.redactions)
         } else {
             String::new()
         }

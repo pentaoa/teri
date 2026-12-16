@@ -94,7 +94,7 @@ pub fn is_context_text(t: &str) -> bool {
     .any(|p| t.starts_with(p))
 }
 
-/// "自动压缩 · 压缩前 352k tokens"
+/// "自动压缩，压缩前 352k tokens"
 pub fn compact_mark_text(trigger: Option<&str>, pre: Option<u64>) -> String {
     let t = match trigger {
         Some("manual") => "手动压缩",
@@ -103,7 +103,7 @@ pub fn compact_mark_text(trigger: Option<&str>, pre: Option<u64>) -> String {
         _ => "压缩",
     };
     match pre {
-        Some(n) => format!("{t} · 压缩前 {} tokens", crate::util::human_tokens(n)),
+        Some(n) => format!("{t}，压缩前 {} tokens", crate::util::human_tokens(n)),
         None => t.to_string(),
     }
 }

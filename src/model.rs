@@ -714,7 +714,7 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
             .unwrap_or_default();
         let kind = v["agentType"].as_str().unwrap_or("subagent");
         m.agent = Some(match v["description"].as_str() {
-            Some(d) if !d.is_empty() => format!("{kind} · {d}"),
+            Some(d) if !d.is_empty() => format!("{kind}：{d}"),
             _ => kind.to_string(),
         });
     }
@@ -861,7 +861,7 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                         if !sa.is_null() {
                             m.agent = Some(if let Some(o) = sa["other"].as_str() {
                                 if o == "guardian" {
-                                    "guardian · 自动审批".into()
+                                    "guardian 自动审批".into()
                                 } else {
                                     o.to_string()
                                 }

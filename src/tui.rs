@@ -168,7 +168,7 @@ fn msg_fp(m: &Msg) -> String {
 /// Context gauge: "▰▰▰▱▱  72%" and its colour.
 fn gauge(s: &Session, cells: usize) -> (String, Color) {
     if s.meta.ctx == 0 {
-        return (format!("{}    ·", " ".repeat(cells)), MUTED);
+        return (format!("{}     ", " ".repeat(cells)), MUTED);
     }
     let w = context::window_for(s.client, s.meta.window, s.meta.max_ctx);
     let pct = (s.meta.ctx * 100 / w.max(1)).min(999);
@@ -783,7 +783,7 @@ impl App {
         std::thread::spawn(move || {
             let (mut ok, mut err) = (0, vec![]);
             for (k, s) in todo.iter().enumerate() {
-                let _ = tx.send(Bg::Progress(format!("归档 {}/{n} · {}", k + 1, s.short_id())));
+                let _ = tx.send(Bg::Progress(format!("归档 {}/{n}  {}", k + 1, s.short_id())));
                 match archive(s) {
                     Ok(_) => ok += 1,
                     Err(e) => err.push(format!("{}: {e}", s.short_id())),
@@ -877,7 +877,7 @@ impl App {
                     Act::Resume,
                 )
             },
-            item("≡", "查看全文", "→ · p 钉住 · f 分叉", Act::View),
+            item("≡", "查看全文", "→  p 钉住  f 分叉", Act::View),
             item("◔", "上下文分析", "构成、压缩记录、能省下的", Act::Analyze),
         ];
         let starred = self.marks.get(&s.key()).is_some_and(|m| m.star);
@@ -890,7 +890,7 @@ impl App {
                 item(
                     "⧉",
                     format!("合并已选的 {} 个会话…", self.marked.len()),
-                    "空格选择 · 合并成一个交接包",
+                    "空格选择，合并成一个交接包",
                     Act::MergeMenu,
                 ),
             );
@@ -954,7 +954,7 @@ impl App {
             });
             items.push(item("✕", "删除", "先归档再删", Act::Delete));
         }
-        let title = format!("{} · {}", s.client.label(), fit(&s.title(), 40));
+        let title = format!("{}：{}", s.client.label(), fit(&s.title(), 40));
         self.modals.push(Modal::Menu { title, items, sel: 0 });
     }
 
@@ -1063,13 +1063,13 @@ impl App {
                         item(
                             "⑂",
                             fit(&label, 44),
-                            format!("{} 条 · {}", k.meta.msgs, ago(k.meta.last_ts, now_ms())),
+                            format!("{} 条  {}", k.meta.msgs, ago(k.meta.last_ts, now_ms())),
                             Act::ViewIdx(i),
                         )
                     })
                     .collect();
                 self.modals.push(Modal::Menu {
-                    title: format!("子代理 · {}", fit(&s.title(), 30)),
+                    title: format!("子代理：{}", fit(&s.title(), 30)),
                     items,
                     sel: 0,
                 });
@@ -1261,7 +1261,7 @@ impl App {
                 self.modals.clear();
                 let key = s.key();
                 self.modals.push(Modal::Text {
-                    title: format!("上下文分析 · {}", fit(&s.title(), 40)),
+                    title: format!("上下文分析：{}", fit(&s.title(), 40)),
                     key: key.clone(),
                     lines: vec!["分析中…".into()],
                     scroll: 0,
@@ -1342,7 +1342,7 @@ impl App {
                         self.info_with_open(
                             "已导出",
                             vec![
-                                format!("{} · {}", k.label_for(s.client), human_size(size)),
+                                format!("{}  {}", k.label_for(s.client), human_size(size)),
                                 if n > 0 {
                                     format!("已遮盖 {n} 处疑似密钥")
                                 } else {
@@ -1408,7 +1408,7 @@ impl App {
                     title: "删除会话".into(),
                     body: vec![
                         fit(&s.title(), 50),
-                        format!("{} · {} · {}", s.client.label(), s.short_id(), human_size(s.size)),
+                        format!("{}  {}  {}", s.client.label(), s.short_id(), human_size(s.size)),
                         String::new(),
                         "会先完整归档，之后仍可以从归档恢复。".into(),
                     ],
@@ -1629,7 +1629,7 @@ impl App {
                 "压缩包已生成",
                 vec![
                     format!(
-                        "{} · 约 {} token（原上下文约 {}）",
+                        "{}，约 {} token（原上下文约 {}）",
                         p.level.label(),
                         human_tokens(p.tokens),
                         human_tokens(p.source_tokens)
@@ -2210,9 +2210,9 @@ impl App {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!("  {} 个项目", self.reg.projects.len()), Style::new().fg(TEXT)),
-            Span::styled("  ·  ", Style::new().fg(BORDER)),
+            Span::raw("    "),
             Span::styled(format!("{n_sess} 个会话"), Style::new().fg(TEXT)),
-            Span::styled("  ·  ", Style::new().fg(BORDER)),
+            Span::raw("    "),
             Span::styled(format!("归档 {}", human_size(self.arch_bytes)), Style::new().fg(TEXT)),
         ];
         if !self.reg.auto_archive {
@@ -2317,7 +2317,7 @@ impl App {
             vec![
                 Span::styled("²", Style::new().fg(ACCENT)),
                 Span::styled("活动", Style::new().fg(TEXT).bold()),
-                Span::styled(format!(" 近 {days} 天 · {total} 条"), Style::new().fg(MUTED)),
+                Span::styled(format!(" 近 {days} 天  {total} 条"), Style::new().fg(MUTED)),
             ],
             false,
         );
@@ -2335,7 +2335,7 @@ impl App {
         let mut title = vec![
             Span::styled("³", Style::new().fg(ACCENT)),
             Span::styled("会话", Style::new().fg(TEXT).bold()),
-            Span::styled(format!(" {pname} · {}", list.len()), Style::new().fg(MUTED)),
+            Span::styled(format!(" {pname}  {}", list.len()), Style::new().fg(MUTED)),
         ];
         if self.filtering || !self.filter.is_empty() {
             title.push(Span::styled("  / ", Style::new().fg(YELLOW)));
@@ -2481,26 +2481,26 @@ impl App {
             Span::styled(format!(" {} ", s.short_id()), Style::new().fg(TEXT)),
         ];
         if let Some(m) = &s.meta.model {
-            t.push(Span::styled(format!("· {m} "), Style::new().fg(MUTED)));
+            t.push(Span::styled(format!("  {m}"), Style::new().fg(MUTED)));
         }
         if let Some(b) = &s.meta.branch {
-            t.push(Span::styled(format!("· ⎇ {b} "), Style::new().fg(MUTED)));
+            t.push(Span::styled(format!("  ⎇ {b}"), Style::new().fg(MUTED)));
         }
         t.push(Span::styled(
-            format!("· {} 次工具 ", s.meta.tools),
+            format!("  {} 次工具", s.meta.tools),
             Style::new().fg(MUTED),
         ));
         if s.meta.ctx > 0 {
             let w = context::window_for(s.client, s.meta.window, s.meta.max_ctx);
             let (_, c) = gauge(&s, 1);
             t.push(Span::styled(
-                format!("· 上下文 {}/{} ", human_tokens(s.meta.ctx), human_tokens(w)),
+                format!("  上下文 {}/{}", human_tokens(s.meta.ctx), human_tokens(w)),
                 Style::new().fg(c),
             ));
         }
         if s.meta.compactions > 0 {
             t.push(Span::styled(
-                format!("· 压缩 {} 次 ", s.meta.compactions),
+                format!("  压缩 {} 次", s.meta.compactions),
                 Style::new().fg(MAGENTA),
             ));
         }
@@ -2544,10 +2544,7 @@ impl App {
             vec![
                 Span::styled(v.client.label(), Style::new().fg(client_color(v.client)).bold()),
                 Span::styled(format!(" {} ", fit(&v.title, 60)), Style::new().fg(TEXT)),
-                Span::styled(
-                    if v.tools { "· 含工具 " } else { "· 只看对话 " },
-                    Style::new().fg(MUTED),
-                ),
+                Span::styled(if v.tools { " 含工具 " } else { " 只看对话 " }, Style::new().fg(MUTED)),
             ],
             true,
         );
@@ -2613,7 +2610,7 @@ impl App {
         }
         let pct = (v.scroll * 100).checked_div(max).unwrap_or(100);
         let turn = v.users.iter().filter(|&&u| u <= v.scroll + 1).count();
-        let pos = format!(" 第 {turn}/{} 轮 · {pct}% ", v.users.len());
+        let pos = format!(" 第 {turn}/{} 轮  {pct}% ", v.users.len());
         let pw = str_width(&pos) as u16;
         if a.width > pw + 4 {
             f.render_widget(
@@ -2912,9 +2909,9 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
     let r = big_rect(area);
     f.render_widget(Clear, r);
     let title = match pv.target {
-        Some(to) if to == pv.from => format!("压缩后开新的 {} 会话 · {}", to.label(), fit(&pv.title, 36)),
-        Some(to) => format!("压缩后转到 {} 继续 · {}", to.label(), fit(&pv.title, 36)),
-        None => format!("生成压缩包 · {}", fit(&pv.title, 40)),
+        Some(to) if to == pv.from => format!("压缩后开新的 {} 会话：{}", to.label(), fit(&pv.title, 36)),
+        Some(to) => format!("压缩后转到 {} 继续：{}", to.label(), fit(&pv.title, 36)),
+        None => format!("生成压缩包：{}", fit(&pv.title, 40)),
     };
     let b = modal_block(&title);
     let inner = b.inner(r).inner(Margin {
@@ -2940,7 +2937,7 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
                 None => "未生成".into(),
             }
         };
-        let txt = format!(" {} · {size} ", lv.label());
+        let txt = format!(" {}  {size} ", lv.label());
         t.push(if i == pv.level {
             Span::styled(txt, Style::new().fg(Color::Rgb(24, 24, 37)).bg(ACCENT).bold())
         } else {
@@ -2972,20 +2969,20 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
             Style::new().fg(GREEN),
         )];
         if p.native_summary {
-            l.push(Span::styled("  · 用了原生压缩摘要", Style::new().fg(MAGENTA)));
+            l.push(Span::styled("  用了原生压缩摘要", Style::new().fg(MAGENTA)));
         }
         if let Some(t) = pv.edited[pv.level]
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
         {
             l.push(Span::styled(
-                format!("  · 已手动修改（约 {} token）", human_tokens(est_tokens(&t))),
+                format!("  已手动修改（约 {} token）", human_tokens(est_tokens(&t))),
                 Style::new().fg(YELLOW),
             ));
         }
         if p.redactions > 0 {
             l.push(Span::styled(
-                format!("  · 已遮盖 {} 处密钥", p.redactions),
+                format!("  已遮盖 {} 处密钥", p.redactions),
                 Style::new().fg(YELLOW),
             ));
         }
@@ -3061,7 +3058,7 @@ fn draw_policy(f: &mut Frame, pv: &PolicyView, area: Rect) {
     f.render_widget(Clear, r);
     let dirty = pv.old != pv.new;
     let b = modal_block(if dirty {
-        "压缩策略 · 有未保存的改动"
+        "压缩策略（有未保存的改动）"
     } else {
         "压缩策略"
     });
@@ -3105,7 +3102,7 @@ fn draw_policy(f: &mut Frame, pv: &PolicyView, area: Rect) {
         out.push(Line::styled(format!(" {e}"), Style::new().fg(RED)));
     } else {
         out.push(Line::styled(
-            " ←→ 修改 · ⏎ 保存（写入前备份原文件）· Esc 放弃",
+            " ←→ 修改  ⏎ 保存（写入前备份原文件）  Esc 放弃",
             Style::new().fg(MUTED),
         ));
     }
@@ -3252,7 +3249,7 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
                     ]),
                     Line::default(),
                     Line::styled(format!(" {hint}"), Style::new().fg(MUTED)),
-                    Line::styled(" ⏎ 保存 · Esc 取消 · Ctrl+U 清空", Style::new().fg(MUTED)),
+                    Line::styled(" ⏎ 保存  Esc 取消  Ctrl+U 清空", Style::new().fg(MUTED)),
                 ]),
                 inner,
             );
@@ -3266,7 +3263,7 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
         } => {
             let r = big_rect(area);
             f.render_widget(Clear, r);
-            let b = modal_block("全文搜索 · 本项目所有会话（含工具输出）");
+            let b = modal_block("全文搜索：本项目所有会话（含工具输出）");
             let inner = b.inner(r).inner(Margin {
                 vertical: 0,
                 horizontal: 1,
@@ -3289,7 +3286,7 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
                     } else if query.trim() != ran.trim() {
                         " ⏎ 重新搜索".to_string()
                     } else {
-                        format!(" 「{ran}」{} 条 · ↑↓ 选择 · ⏎ 打开原文", hits.len())
+                        format!(" 「{ran}」{} 条  ↑↓ 选择  ⏎ 打开原文", hits.len())
                     },
                     Style::new().fg(MUTED),
                 ),
@@ -3437,7 +3434,7 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
             ];
             let r = centered(area, 60, rows.len() as u16 + 2);
             f.render_widget(Clear, r);
-            let b = modal_block("帮助 · 按任意键关闭");
+            let b = modal_block("帮助（按任意键关闭）");
             let inner = b.inner(r);
             f.render_widget(b, r);
             let out: Vec<Line> = rows
