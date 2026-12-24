@@ -2,6 +2,24 @@
 
 All notable changes to teri. 中文在前，English follows each section.
 
+## v1.0.0
+
+### 中文
+
+- 在会话列表按 `b` 查看占用最大的对话，再按一次恢复时间排序。右下角分开显示原生数据和当前归档的大小。OpenCode 的占用按消息和内容字节数估算。
+- 预览移到后台，快速滚动时跳过中间项。普通日志从末尾分块读取，最近 16 个预览可复用。
+- 在项目菜单查看「空间用量」，或运行 `teri sessions --sort size`。按 `d` 手动清理前会显示明细，确认后保留可恢复的归档。`teri prune --max-size 2G --days 30` 只预览，加 `--yes` 才执行。
+- 删除前核对原文件和压缩归档。会话发生变更、OpenCode 导出不完整或仍有子会话时停止删除。
+- 提供 Linux 和 macOS 的 x86_64、ARM64 预编译包及 `SHA256SUMS`。解压后把 `teri` 放到 PATH 中的目录即可。Linux 使用 musl，macOS 的 ARM64 包适用于 Apple 芯片。
+
+### English
+
+- Press `b` to bring the largest sessions to the top. The preview shows native and archived sizes separately. OpenCode sizes are estimates.
+- Previews load in the background, skip intermediate selections and reuse the last 16 results. Plain logs are read backwards in blocks.
+- Inspect storage in the project menu or with `teri sessions --sort size`. Press `d` to review a session before removing its native copy. The archive remains available for recovery. `teri prune --max-size 2G --days 30` previews cleanup until you add `--yes`.
+- Verify the source and compressed archive before deletion. Skip changed sessions, incomplete OpenCode exports and OpenCode parents with live children.
+- Download a Linux or macOS build for x86_64 or ARM64, verify it against `SHA256SUMS`, extract it and place `teri` on your PATH. Linux builds use musl. For Apple silicon, choose aarch64-apple-darwin.
+
 ## v0.4.0
 
 ### 中文

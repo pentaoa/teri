@@ -46,11 +46,15 @@
 ---
 
 > [!IMPORTANT]
-> **Your data stays on this machine.** teri makes no network calls and runs no background process. It only reads the session data that Claude Code, Codex and OpenCode write themselves (OpenCode's SQLite database is opened read-only). It writes to their directories only when you choose copy, move, restore or delete from a menu, and it always makes a full archive copy before it deletes anything.
+> **Data and permissions** Archiving, searching and L1/L2 handoff preparation run locally. L3 summaries and project briefs use your configured model client. A handoff shares the selected context with the receiving client. teri archives and verifies a session before removing its native copy.
 
 ## Quick start
 
-**You need:** Linux (x86_64 / arm64) or macOS, stable Rust, and at least one of [Claude Code](https://docs.anthropic.com/en/docs/claude-code), the [Codex CLI](https://github.com/openai/codex) or [OpenCode](https://opencode.ai). For day-to-day use, see the [user guide](docs/usage.en.md).
+Use Linux or macOS on x86_64 or ARM64 with [Claude Code](https://docs.anthropic.com/en/docs/claude-code), the [Codex CLI](https://github.com/openai/codex) or [OpenCode](https://opencode.ai). See the [user guide](docs/usage.en.md) for daily use.
+
+**Install a binary**  Download the appropriate `.tar.gz` and `SHA256SUMS` from [GitHub Releases](https://github.com/pentaoa/teri/releases/latest). Choose `unknown-linux-musl` for Linux or `apple-darwin` for macOS. Use `aarch64` for Apple silicon or other ARM64 systems and `x86_64` for Intel or AMD. Verify the SHA-256 checksum, extract the archive, place `teri` on your PATH and run `teri --version`.
+
+**Build from source**  Install stable Rust and a C compiler.
 
 ```bash
 git clone https://github.com/pentaoa/teri.git
@@ -73,8 +77,8 @@ Run `teri --version` to see the installed version.
 | --- | --- |
 | **Projects** | Listed directories, how many sessions each has, and archive state (● all archived / ◐ has new content) |
 | **Activity** | A btop-style bar chart of messages per day for the selected project. Its width follows the window |
-| **Sessions** | `CL` / `CX` / `OC` badge, title, message count, context gauge (`▰▰▰▱▱ 72%`; ⟳n means the client compacted it n times), last update, size and archive state. Claude titles come from the custom title, then the AI title, then the first prompt; Codex titles come from the thread name |
-| **Preview** | Model, branch, tool-call count, current context use, compaction count and the last few turns. teri reads only the end of the file, so even huge sessions show up at once |
+| **Sessions** | `CL` / `CX` / `OC` badge, title, message count, context gauge (`▰▰▰▱▱ 72%`; ⟳n means the client compacted it n times), last update, storage (native data plus current archive) and archive state. Claude titles come from the custom title, then the AI title, then the first prompt; Codex titles come from the thread name |
+| **Preview** | Model, branch, tool-call count, current context use, compaction count and the last few turns. The bottom border shows native size, archive size and total usage |
 | **Reader** | The whole conversation. Jump turn by turn and show or hide tool calls and their output. Native compactions show as a divider plus the summary. Press <kbd>p</kbd> to pin a message |
 | **Action menu** | Opens with Enter: resume, context analysis, hand off to another product, restart compressed, slim and continue, packs, export, copy or move, archive, restore, delete |
 
@@ -180,7 +184,7 @@ The arrow keys, <kbd>Enter</kbd> and <kbd>Esc</kbd> are enough for everything. L
 | Projects | → or l | Open the project's sessions |
 | Sessions | → or l | Open the reader |
 | Sessions / reader | ← or h | Go back one level |
-| Projects | Enter | Project menu: sessions, new Claude / Codex / OpenCode session, archive all, auto-archive on or off, compaction policy, remove from list |
+| Projects | Enter | Project menu: sessions, new Claude / Codex / OpenCode session, archive all, auto-archive on or off, compaction policy, project memory, storage usage, remove from list |
 | Sessions | Enter | Session action menu |
 | Menu | ↑ ↓ / Enter or → / Esc or ← | Choose / run or open a submenu / go back. Keys 1–9 jump to that item |
 | Confirm dialog | ← → / Enter / Esc | Switch between Cancel and the action / run it / cancel. Cancel is selected by default |
@@ -199,6 +203,7 @@ The arrow keys, <kbd>Enter</kbd> and <kbd>Esc</kbd> are enough for everything. L
 | Where | Key | Action |
 | --- | --- | --- |
 | Sessions | `/` | Search titles, session ids, client and model; all words must match |
+| Sessions | b | Sort largest first. Press again to return to newest first. |
 | Sessions | c | Resume the selected session |
 | Sessions | t | Compress and continue in another product |
 | Sessions | z | Build a pack (L1 / L2 / L3) |
@@ -227,6 +232,7 @@ The arrow keys, <kbd>Enter</kbd> and <kbd>Esc</kbd> are enough for everything. L
 | `teri add [dir]` | Add a directory to the list |
 | `teri rm [dir]` | Remove a directory from the list. No files are deleted |
 | `teri ls` | Projects, session counts, sessions waiting to be archived, and last activity |
+| `teri sessions [dir] --sort size` | List native, archived and total storage for each session, largest first, including separate rows for child sessions |
 | `teri sessions [dir]` | List a project's sessions: archive state, client, id, messages, last update, size, title |
 | `teri archive [--all] [--quiet]` | Archive sessions with new content in the current project, or in all projects. For append-only logs only the new part is compressed |
 | `teri ctx <session-id>` | Context analysis: usage, make-up, largest items, possible savings, compaction history |
@@ -237,6 +243,7 @@ The arrow keys, <kbd>Enter</kbd> and <kbd>Esc</kbd> are enough for everything. L
 | `teri rename <session-id> <title>` | Rename, written to the client's own title record |
 | `teri grep <words> [--all]` | Full-text search |
 | `teri stats [dir] [--all] [--days N]` | Usage stats |
+| `teri prune --max-size 2G [--days N] [--all] [--yes]` | Preview oldest-first cleanup by total native session size. Archives are separate. See Storage usage in the project menu. |
 | `teri prune --days N [--all] [--yes]` | Clean up sessions untouched for N days (archived first; preview without `--yes`) |
 | `teri memory [--link]` | Project memory files; `--link` adds `@AGENTS.md` to CLAUDE.md |
 | `teri brief [--write]` | Distill a project brief; `--write` puts it in AGENTS.md's teri block |
@@ -251,6 +258,7 @@ teri pack 3f2a91c0 --level 2
 teri grep "connection refused"
 teri stats --all --days 30
 teri prune --days 90          # see what would go first
+teri prune --max-size 2G --days 30  # target 2 GB and keep the last 30 days
 # archive every hour
 0 * * * * $HOME/.cargo/bin/teri archive --all --quiet
 ```
@@ -286,7 +294,7 @@ If an original file gets shorter or is rewritten, teri renames the older archive
 
 ## How it works
 
-teri has no daemon and no async runtime. At startup, a background thread lists `~/.claude/projects/*/*.jsonl` (including `subagents/`) and `~/.codex/sessions/**/rollout-*.jsonl(.zst)` and `~/.codex/archived_sessions/`. Files missing from the cache, or whose size or modification time changed, are read line by line. teri first checks the line's `type` field, so it parses only message and tool-call lines and skips large items such as encrypted reasoning. Several files are processed in parallel. The results go into the cache and are merged with the archive index. OpenCode keeps sessions in SQLite: teri opens the database read-only and gets the stats with aggregate queries. To archive a session it exports it as JSONL whose content matches `opencode session export`, and restoring hands it to `opencode session import`. Ratatui draws the UI, and the preview reads only the last 256 KB of a file.
+teri has no daemon and no async runtime. At startup, a background thread lists `~/.claude/projects/*/*.jsonl` (including `subagents/`) and `~/.codex/sessions/**/rollout-*.jsonl(.zst)` and `~/.codex/archived_sessions/`. Files missing from the cache, or whose size or modification time changed, are read line by line. teri first checks the line's `type` field, so it parses only message and tool-call lines and skips large items such as encrypted reasoning. Several files are processed in parallel. The results go into the cache and are merged with the archive index. OpenCode keeps sessions in SQLite: teri opens the database read-only and gets the stats with aggregate queries. To archive a session it exports it as JSONL whose content matches `opencode session export`, and restoring hands it to `opencode session import`. Ratatui draws the UI. The preview loads and wraps text in the background, skipping intermediate selections during fast scrolling. For plain logs it reads backwards in blocks until it finds 14 messages. It caches up to 16 previews until the next scan.
 
 ```mermaid
 flowchart LR
@@ -392,7 +400,7 @@ src/util.rs                    Time, atomic writes, secret masking, UUIDs
 - [x] `teri ctx`, `teri pack`, `teri slim`
 - [x] `teri stats`, `teri fork`, `teri grep`, `teri rename`, `teri prune`, `teri brief`, `teri memory`
 - [x] Cleanup by age (`teri prune`); Claude's `cleanupPeriodDays` is in the policy panel
-- [ ] Cleanup by size cap
+- [x] Cleanup by size cap (`teri prune --max-size 2G`)
 - [x] Incremental archives
 
 ## Development

@@ -9,6 +9,7 @@ mod pack;
 mod parse;
 mod pins;
 mod policy;
+mod prune;
 mod tui;
 mod util;
 
@@ -22,7 +23,7 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管�
   teri add [目录]      加入管理名单
   teri rm [目录]       移出管理名单（不删除任何文件）
   teri ls              列出项目和会话数
-  teri sessions [目录] 列出项目下的会话
+  teri sessions [目录] [--sort size] 列出会话，按占用排序时显示原生和归档明细
   teri archive [--all] 归档当前项目（或全部项目）有新内容的会话，适合放进 cron
   teri ctx <会话ID>    上下文分析：用量、构成、压缩记录、能省下的
   teri slim <会话ID>   瘦身：复制出一个大段工具输出换成一行说明的新会话
@@ -41,8 +42,8 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管�
                        用 claude / codex 从最近的会话提炼项目简报；--write 写进 AGENTS.md 的 teri 区块
   teri grep <关键词> [--all] [--in 目录]
                        全文搜索：在会话的对话、工具调用和输出里找（不区分大小写）
-  teri prune --days N [--all] [--yes]
-                       清理：把 N 天没动过的会话完整归档后从原位置删除（默认只列出，--yes 才执行）
+  teri prune [--days N] [--max-size 2G] [--all] [--yes]
+                       按天数或原生会话总大小清理，最旧优先。可组合使用，默认预览，--yes 才归档后删除
   teri statusline      Claude 状态栏：上下文水位、压缩次数、快满时提醒（由压缩策略面板安装）
   teri help / version
 
@@ -85,7 +86,7 @@ fn main() {
         }),
         "statusline" => hook::statusline(),
         "stats" => stats_cmd(&args),
-        "prune" => prune_cmd(&args),
+        "prune" => prune::run(&args),
         "grep" | "search" => grep_cmd(&args),
         "brief" => brief_cmd(&args),
         "memory" => memory_cmd(&args),
@@ -449,75 +450,6 @@ fn grep_cmd(args: &Args) -> R<()> {
     Ok(())
 }
 
-fn prune_cmd(args: &Args) -> R<()> {
-    let days: i64 = args
-        .opt("days")
-        .ok_or("要给出 --days N（N 天没有更新的会话）")?
-        .parse()
-        .map_err(|_| "--days 要是数字")?;
-    if days < 1 {
-        return Err("--days 至少是 1".into());
-    }
-    let reg = Registry::load()?;
-    let roots: Vec<String> = if args.flag("all") {
-        reg.projects.iter().map(|p| p.path.clone()).collect()
-    } else {
-        let d = dir_arg(args);
-        let pi = reg.find(&d).ok_or_else(|| format!("{d} 不在名单里（或者用 --all）"))?;
-        vec![reg.projects[pi].path.clone()]
-    };
-    let cut = now_ms() - days * 86_400_000;
-    let all = scan();
-    let old: Vec<&Session> = all
-        .iter()
-        .filter(|s| s.path.is_some() && s.meta.last_ts > 0 && s.meta.last_ts < cut)
-        .filter(|s| {
-            reg.find(&s.meta.cwd)
-                .is_some_and(|i| roots.contains(&reg.projects[i].path))
-        })
-        .collect();
-    if old.is_empty() {
-        println!("没有超过 {days} 天未更新的会话");
-        return Ok(());
-    }
-    let bytes: u64 = old.iter().map(|s| s.size).sum();
-    let now = now_ms();
-    for s in &old {
-        println!(
-            "{:<8} {}  {:<12} {:>8}  {}",
-            s.client.key(),
-            s.short_id(),
-            ago(s.meta.last_ts, now),
-            human_size(s.size),
-            one_line(&s.title(), 50)
-        );
-    }
-    println!("\n共 {} 个会话，{}。", old.len(), human_size(bytes));
-    if !args.flag("yes") {
-        println!("这只是预览。加 --yes 才会执行：每个会话先完整归档并核对，然后从原位置删除；之后可以在 teri 里恢复。");
-        return Ok(());
-    }
-    let (mut ok, mut bad) = (0, 0);
-    for s in old {
-        match ops::delete(s) {
-            Ok(()) => ok += 1,
-            Err(e) => {
-                bad += 1;
-                eprintln!("{} {}：{e}", s.client.key(), s.short_id());
-            }
-        }
-    }
-    println!(
-        "已归档并删除 {ok} 个{}",
-        if bad > 0 {
-            format!("，{bad} 个失败")
-        } else {
-            String::new()
-        }
-    );
-    Ok(())
-}
-
 fn ls() -> R<()> {
     let reg = Registry::load()?;
     if reg.projects.is_empty() {
@@ -550,7 +482,25 @@ fn sessions(args: &Args) -> R<()> {
     let Some(pi) = reg.find(&d) else {
         return Err(format!("{d} 不在名单里"));
     };
+    if args.flag("sort") || args.opt("sort").is_some_and(|v| v != "size") {
+        return Err("按占用排序请用 --sort size".into());
+    }
     let all = scan();
+    if args.opt("sort") == Some("size") {
+        let mut sessions: Vec<_> = all.iter().filter(|s| reg.find(&s.meta.cwd) == Some(pi)).collect();
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.storage_bytes()));
+        for s in sessions {
+            let prefix = if s.meta.parent.is_some() { "⑂ " } else { "" };
+            println!(
+                "{:<8} {:<36}  {}  {prefix}{}",
+                s.client.key(),
+                s.meta.id,
+                s.storage_breakdown(),
+                one_line(&s.title(), 60)
+            );
+        }
+        return Ok(());
+    }
     let g = group(&reg, &all);
     let now = now_ms();
     let keys: std::collections::HashSet<String> = all.iter().map(|s| s.key()).collect();
@@ -594,7 +544,7 @@ fn sessions(args: &Args) -> R<()> {
             s.meta.id,
             s.meta.msgs,
             ago(s.meta.last_ts, now),
-            human_size(s.size),
+            s.storage_label(),
             if child {
                 format!("  ⑂ {}", one_line(s.meta.agent.as_deref().unwrap_or("subagent"), 56))
             } else {

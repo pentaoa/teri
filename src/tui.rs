@@ -1,6 +1,7 @@
 //! The interactive manager. Arrow keys, Enter and Esc drive everything:
 //!   ↑↓ move · → go deeper (project → sessions → full text) · ← back
 //!   ⏎ action menu for the selected item · Esc back / close / quit
+mod preview;
 use crate::context;
 use crate::marks::{self, Mark};
 use crate::model::*;
@@ -9,6 +10,7 @@ use crate::pack::{self, Level, Pack, LEVELS};
 use crate::pins;
 use crate::policy::{self, Policy, Scope};
 use crate::util::*;
+use preview::Preview;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::crossterm::execute;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
@@ -291,10 +293,12 @@ enum Act {
     Archive,
     Restore,
     Delete,
-    DoDelete,
+    DoDelete(Box<Session>),
     ProjSessions,
     ProjNew(Client),
     ProjArchiveAll,
+    Storage,
+    Largest,
     ProjAutoArchive,
     ProjRemove,
     DoProjRemove,
@@ -472,9 +476,10 @@ pub struct App {
     scanned: bool,
     tx: Sender<Bg>,
     rx: Receiver<Bg>,
-    preview: Option<(String, u64, Vec<Msg>)>,
+    preview: Preview,
     pending: Option<(Command, String)>,
     arch_bytes: u64,
+    by_size: bool,
     quit: bool,
     tick: u64,
     auto_archived: bool,
@@ -484,6 +489,14 @@ pub struct App {
     marked: HashSet<String>,
     /// stars and notes
     marks: HashMap<String, Mark>,
+}
+
+fn window_start(n: usize, visible: usize, selected: usize, offset: usize) -> usize {
+    let visible = visible.max(1);
+    offset
+        .min(selected)
+        .max(selected.saturating_sub(visible - 1))
+        .min(n.saturating_sub(visible))
 }
 
 impl App {
@@ -521,9 +534,10 @@ impl App {
             scanned: false,
             tx,
             rx,
-            preview: None,
+            preview: Preview::default(),
             pending: None,
             arch_bytes: 0,
+            by_size: false,
             quit: false,
             tick: 0,
             auto_archived: false,
@@ -543,8 +557,17 @@ impl App {
         });
     }
 
+    fn sort_sessions(&mut self, by_size: bool) {
+        self.by_size = by_size;
+        self.sstate = TableState::default().with_selected(Some(0));
+        self.rebuild_selecting(None);
+    }
+
     fn rebuild(&mut self) {
-        let keep_key = self.cur_session().map(|s| s.key());
+        self.rebuild_selecting(self.cur_session().map(Session::key));
+    }
+
+    fn rebuild_selecting(&mut self, keep_key: Option<String>) {
         let f = self.filter.to_lowercase();
         let mut lists: Vec<Vec<usize>> = vec![vec![]; self.reg.projects.len()];
         let keys: HashSet<String> = self.all.iter().map(|s| s.key()).collect();
@@ -591,6 +614,11 @@ impl App {
             }
             lists[pi].push(i);
         }
+        if self.by_size {
+            for list in &mut lists {
+                list.sort_by_key(|&i| std::cmp::Reverse(self.all[i].storage_bytes()));
+            }
+        }
         self.lists = lists;
         self.children = children;
         if let Some(pi) = self.pstate.selected() {
@@ -615,11 +643,11 @@ impl App {
     fn cur_project(&self) -> Option<&Project> {
         self.pstate.selected().and_then(|i| self.reg.projects.get(i))
     }
-    fn cur_list(&self) -> Vec<usize> {
+    fn cur_list(&self) -> &[usize] {
         self.pstate
             .selected()
             .and_then(|i| self.lists.get(i))
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default()
     }
     fn cur_session(&self) -> Option<&Session> {
@@ -640,12 +668,13 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Bg::Scanned(s, b) => {
+                    let keep_key = self.cur_session().map(Session::key);
                     self.all = s;
                     self.arch_bytes = b;
                     self.scanned = true;
                     self.busy = None;
-                    self.preview = None;
-                    self.rebuild();
+                    self.preview.clear();
+                    self.rebuild_selecting(keep_key);
                     if !self.auto_archived && self.reg.auto_archive {
                         self.auto_archived = true;
                         self.archive_many(None, true);
@@ -800,21 +829,6 @@ impl App {
             };
             let _ = tx.send(Bg::Done(msg, err.is_empty()));
         });
-    }
-
-    fn ensure_preview(&mut self) {
-        let Some(s) = self.cur_session() else {
-            self.preview = None;
-            return;
-        };
-        let key = s.key();
-        if let Some((k, sz, _)) = &self.preview {
-            if *k == key && *sz == s.size {
-                return;
-            }
-        }
-        let msgs = ops::tail(s, 14).unwrap_or_default();
-        self.preview = Some((key, s.size, msgs));
     }
 
     fn open_viewer(&mut self) {
@@ -980,6 +994,7 @@ impl App {
             ),
             item("⚙", "压缩策略…", "三家的自动压缩、提示词、钩子", Act::Policy),
             item("☰", "项目记忆…", "AGENTS.md / CLAUDE.md、项目简报", Act::MemoryMenu),
+            item("▤", "空间用量…", "按客户端查看会话大小和归档占用", Act::Storage),
             item("✕", "移出管理名单", "不删除任何文件", Act::ProjRemove),
         ];
         self.modals.push(Modal::Menu {
@@ -1063,7 +1078,12 @@ impl App {
                         item(
                             "⑂",
                             fit(&label, 44),
-                            format!("{} 条  {}", k.meta.msgs, ago(k.meta.last_ts, now_ms())),
+                            format!(
+                                "{}  {} 条  {}",
+                                k.storage_label(),
+                                k.meta.msgs,
+                                ago(k.meta.last_ts, now_ms())
+                            ),
                             Act::ViewIdx(i),
                         )
                     })
@@ -1117,6 +1137,26 @@ impl App {
                     value: self.marks.get(&s.key()).map(|m| m.note.clone()).unwrap_or_default(),
                     kind: InputKind::Note(s.key()),
                 });
+            }
+            Act::Storage => {
+                let Some(pi) = self.pstate.selected() else { return };
+                let lines = crate::prune::usage(&self.reg, pi, &self.all);
+                self.modals.clear();
+                self.modals.push(Modal::Info {
+                    title: "项目空间用量".into(),
+                    lines,
+                    actions: vec![
+                        item("↓", "按占用从大到小查看会话", "", Act::Largest),
+                        item("✓", "关闭", "", Act::Close),
+                    ],
+                    sel: 0,
+                });
+            }
+            Act::Largest => {
+                self.modals.clear();
+                self.focus = Focus::Sessions;
+                self.filter.clear();
+                self.sort_sessions(true);
             }
             Act::MemoryMenu => {
                 let st = crate::memory::status(&proj_dir);
@@ -1404,22 +1444,35 @@ impl App {
             }
             Act::Delete => {
                 let Some(s) = sess else { return };
+                if s.path.is_none() {
+                    self.say("这条会话只剩归档，没有原生会话可删", false);
+                    return;
+                }
                 self.modals.push(Modal::Confirm {
-                    title: "删除会话".into(),
+                    title: "删除原生会话".into(),
                     body: vec![
                         fit(&s.title(), 50),
-                        format!("{}  {}  {}", s.client.label(), s.short_id(), human_size(s.size)),
+                        format!("{}  {}", s.client.label(), s.short_id()),
+                        s.storage_breakdown(),
                         String::new(),
-                        "会先完整归档，之后仍可以从归档恢复。".into(),
+                        "删除前会更新并校验归档。归档仍占空间，可恢复。".into(),
                     ],
                     yes: "删除".into(),
-                    act: Act::DoDelete,
+                    act: Act::DoDelete(Box::new(s)),
                     sel: 0,
                 });
             }
-            Act::DoDelete => {
-                let Some(s) = sess else { return };
+            Act::DoDelete(confirmed) => {
                 self.modals.clear();
+                let Some(s) = sess.filter(|s| {
+                    s.key() == confirmed.key()
+                        && s.path == confirmed.path
+                        && s.size == confirmed.size
+                        && s.mtime == confirmed.mtime
+                }) else {
+                    self.say("所选会话已变更，请重新选择", false);
+                    return;
+                };
                 match ops::delete(&s) {
                     Ok(()) => self.say(format!("已删除 {}（归档保留）", s.short_id()), true),
                     Err(e) => self.say(format!("删除失败：{e}"), false),
@@ -1799,6 +1852,7 @@ impl App {
             }
             KeyCode::Char('?') => self.modals.push(Modal::Help),
             KeyCode::Char('r') | KeyCode::F(5) => self.rescan(),
+            KeyCode::Char('b') if self.focus == Focus::Sessions => self.sort_sessions(!self.by_size),
             KeyCode::Char('a') if self.focus == Focus::Sessions => self.act(Act::Archive),
             KeyCode::Char('e') if self.focus == Focus::Sessions => self.act(Act::ExportMenu),
             KeyCode::Char('c') if self.focus == Focus::Sessions => self.act(Act::Resume),
@@ -2366,14 +2420,32 @@ impl App {
         let now = now_ms();
         let sel = self.sstate.selected();
         let sel_bg = if focused { BG_SEL } else { Color::Rgb(38, 40, 56) };
-        let rows: Vec<Row> = list
+        let n = list.len();
+        let vis = a.height.saturating_sub(3) as usize;
+        let start = window_start(n, vis, sel.unwrap_or(0), self.sstate.offset());
+        // Preserve title and disk usage even on narrow terminals.
+        let columns = [
+            ("", Constraint::Length(4), true),
+            ("标题", Constraint::Min(6), true),
+            ("消息", Constraint::Length(5), a.width >= 36),
+            ("上下文", Constraint::Length(13), a.width >= 50),
+            ("更新", Constraint::Length(12), a.width >= 63),
+            (
+                if self.by_size { "占用 ↓" } else { "占用" },
+                Constraint::Length(10),
+                true,
+            ),
+            ("", Constraint::Length(1), true),
+        ];
+        let rows: Vec<Row> = list[start..]
             .iter()
+            .take(vis)
             .enumerate()
             .map(|(ri, &i)| {
                 let s = &self.all[i];
                 let dim = s.arch == Arch::Only;
                 let ts = Style::new().fg(if dim { MUTED } else { TEXT });
-                Row::new(vec![
+                let cells = [
                     Cell::from(Line::from(if self.marked.contains(&s.key()) {
                         vec![Span::styled("✓", Style::new().fg(GREEN).bold()), badge(s.client)]
                     } else {
@@ -2409,40 +2481,40 @@ impl App {
                     },
                     Cell::from(Span::styled(ago(s.meta.last_ts, now), Style::new().fg(MUTED))),
                     Cell::from(
-                        Line::from(Span::styled(human_size(s.size), Style::new().fg(MUTED)))
-                            .alignment(Alignment::Right),
+                        Line::from(Span::styled(
+                            s.storage_label(),
+                            Style::new().fg(if self.by_size { ACCENT } else { TEXT }),
+                        ))
+                        .alignment(Alignment::Right),
                     ),
                     Cell::from(arch_glyph(s.arch)),
-                ])
+                ];
+                Row::new(
+                    cells
+                        .into_iter()
+                        .zip(columns)
+                        .filter_map(|(cell, (_, _, show))| show.then_some(cell)),
+                )
                 // patch only the row background, so the CL/CX badge keeps its own colour
-                .style(if sel == Some(ri) {
+                .style(if sel == Some(start + ri) {
                     Style::new().bg(sel_bg)
                 } else {
                     Style::new()
                 })
             })
             .collect();
-        let header = Row::new(vec!["", "标题", "消息", "上下文", "更新", "大小", ""])
+        let visible = columns.into_iter().filter(|(_, _, show)| *show);
+        let header = Row::new(visible.clone().map(|(label, _, _)| label))
             .style(Style::new().fg(MUTED).add_modifier(Modifier::UNDERLINED));
-        let t = Table::new(
-            rows,
-            [
-                Constraint::Length(4),
-                Constraint::Min(10),
-                Constraint::Length(5),
-                Constraint::Length(13),
-                Constraint::Length(12),
-                Constraint::Length(8),
-                Constraint::Length(1),
-            ],
-        )
-        .header(header)
-        .block(block)
-        .column_spacing(1)
-        .highlight_symbol(if focused { "▌" } else { " " });
-        f.render_stateful_widget(t, a, &mut self.sstate);
-        let n = list.len();
-        let vis = a.height.saturating_sub(3) as usize;
+        let t = Table::new(rows, visible.map(|(_, width, _)| width))
+            .header(header)
+            .block(block)
+            .column_spacing(1)
+            .highlight_symbol(if focused { "▌" } else { " " });
+        // The table only sees the viewport. Keyboard navigation uses absolute indices.
+        *self.sstate.offset_mut() = start;
+        let mut viewport = TableState::default().with_selected(sel.map(|i| i.saturating_sub(start)));
+        f.render_stateful_widget(t, a, &mut viewport);
         if n > vis {
             let mut sb = ScrollbarState::new(n.saturating_sub(vis)).position(self.sstate.offset());
             f.render_stateful_widget(
@@ -2461,8 +2533,8 @@ impl App {
     }
 
     fn draw_preview(&mut self, f: &mut Frame, a: Rect) {
-        self.ensure_preview();
-        let Some(s) = self.cur_session().cloned() else {
+        let Some(&index) = self.cur_list().get(self.sstate.selected().unwrap_or(0)) else {
+            self.preview.deselect();
             f.render_widget(
                 boxed(
                     vec![
@@ -2475,6 +2547,7 @@ impl App {
             );
             return;
         };
+        let s = &self.all[index];
         let mut t = vec![
             Span::styled("⁴", Style::new().fg(ACCENT)),
             Span::styled(s.client.label(), Style::new().fg(client_color(s.client)).bold()),
@@ -2492,7 +2565,7 @@ impl App {
         ));
         if s.meta.ctx > 0 {
             let w = context::window_for(s.client, s.meta.window, s.meta.max_ctx);
-            let (_, c) = gauge(&s, 1);
+            let (_, c) = gauge(s, 1);
             t.push(Span::styled(
                 format!("  上下文 {}/{}", human_tokens(s.meta.ctx), human_tokens(w)),
                 Style::new().fg(c),
@@ -2506,10 +2579,14 @@ impl App {
         }
         t.push(arch_glyph(s.arch));
         t.push(Span::styled(format!(" {}", arch_text(s.arch)), Style::new().fg(MUTED)));
-        let block = boxed(t, false);
+        let mut sizes = s.storage_breakdown();
+        if str_width(&sizes) + 4 > a.width as usize {
+            // The total is already in the table above.
+            sizes = s.storage_parts();
+        }
+        let block = boxed(t, false).title_bottom(Line::styled(format!(" {sizes} "), Style::new().fg(ACCENT)));
         let inner = block.inner(a);
         f.render_widget(block, a);
-        let msgs = self.preview.as_ref().map(|p| p.2.clone()).unwrap_or_default();
         let note = self
             .marks
             .get(&s.key())
@@ -2520,7 +2597,7 @@ impl App {
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(" ✎ ", Style::new().fg(YELLOW)),
-                    Span::styled(fit(&n, top.width as usize - 4), Style::new().fg(YELLOW)),
+                    Span::styled(fit(&n, top.width.saturating_sub(4) as usize), Style::new().fg(YELLOW)),
                 ])),
                 top,
             );
@@ -2528,7 +2605,13 @@ impl App {
         } else {
             inner
         };
-        let (lines, _, _) = msg_lines(s.client, &msgs, inner.width as usize, 12, &HashSet::new());
+        let Some(lines) = self.preview.get(index, s, inner.width) else {
+            f.render_widget(
+                Paragraph::new(Line::styled("  读取预览…", Style::new().fg(MUTED))),
+                inner,
+            );
+            return;
+        };
         let h = inner.height as usize;
         let start = lines.len().saturating_sub(h + 1);
         let mut shown: Vec<Line> = lines[start..].to_vec();
@@ -2671,6 +2754,7 @@ impl App {
                     ("→", "全文"),
                     ("⏎", "操作"),
                     ("←", "项目"),
+                    ("b", if self.by_size { "按时间" } else { "按占用" }),
                     ("/", "搜索"),
                     ("?", "帮助"),
                     ("Esc", "返回"),
@@ -3412,6 +3496,7 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
                 ("Esc", "返回 / 关闭 / 退出"),
                 ("", ""),
                 ("/", "搜索会话标题和 ID"),
+                ("b", "会话列表按磁盘占用降序排列，再按恢复最近更新"),
                 ("c", "继续选中的会话"),
                 ("t", "压缩后转到另一个产品继续"),
                 ("z", "生成压缩包（L1 / L2 / L3）"),
@@ -3490,7 +3575,13 @@ fn event_loop(term: &mut DefaultTerminal, app: &mut App) -> R<()> {
             app.rescan();
             continue;
         }
-        let timeout = Duration::from_millis(if app.busy.is_some() { 80 } else { 250 });
+        let timeout = Duration::from_millis(if app.viewer.is_none() && app.preview.pending() {
+            18
+        } else if app.busy.is_some() {
+            80
+        } else {
+            250
+        });
         if event::poll(timeout).ctx("poll")? {
             match event::read().ctx("read")? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k),
@@ -3505,6 +3596,99 @@ fn event_loop(term: &mut DefaultTerminal, app: &mut App) -> R<()> {
         if last.elapsed() >= Duration::from_millis(80) {
             app.tick += 1;
             last = Instant::now();
+        }
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn session(id: &str, size: u64, arch: Arch, arch_size: u64) -> Session {
+        Session {
+            client: Client::Claude,
+            path: (arch != Arch::Only).then(|| PathBuf::from(id)),
+            meta: Meta {
+                id: id.into(),
+                cwd: "/demo".into(),
+                title: id.into(),
+                user_msgs: 1,
+                ..Meta::default()
+            },
+            size,
+            mtime: 0,
+            arch,
+            arch_size,
+        }
+    }
+
+    fn app() -> App {
+        let mut reg = Registry::default();
+        reg.add("/demo");
+        let mut app = App::new(reg, Some(0), None);
+        app.all = vec![
+            session("newest", 900, Arch::None, 0),
+            session("largest", 800, Arch::Stale, 300),
+            session("archived", 9000, Arch::Only, 400),
+        ];
+        app.rebuild();
+        app
+    }
+
+    #[test]
+    fn only_counts_data_still_present() {
+        let mut s = session("live", 2048, Arch::Current, 1024);
+        assert_eq!(s.storage_breakdown(), "原生 2 KB  归档 1 KB  合计 3 KB");
+        s.client = Client::OpenCode;
+        assert_eq!(s.storage_label(), "≈3 KB");
+        s.path = None;
+        s.arch = Arch::Only;
+        assert_eq!(s.storage_breakdown(), "原生 —  归档 1 KB  合计 1 KB");
+    }
+
+    #[test]
+    fn toggle_size_then_rescan_preserves_selected_session() {
+        let mut app = app();
+        let key = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE);
+        app.key(key);
+        assert_eq!(app.cur_list(), &[1, 0, 2]);
+        assert_eq!(app.cur_session().unwrap().meta.id, "largest");
+        let mut updated = app.all.clone();
+        updated.insert(0, session("another", 2000, Arch::None, 0));
+        app.tx.send(Bg::Scanned(updated, 700)).unwrap();
+        app.poll_bg();
+        assert_eq!(app.cur_session().unwrap().meta.id, "largest");
+        app.key(key);
+        assert_eq!(app.cur_list(), &[0, 1, 2, 3]);
+        app.act(Act::Largest);
+        assert_eq!(app.cur_list(), &[0, 2, 1, 3]);
+    }
+
+    #[test]
+    fn changed_session_needs_a_new_confirmation() {
+        let mut app = app();
+        app.act(Act::Delete);
+        app.all[0].size += 1;
+        app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(app.modals.is_empty());
+        assert_eq!(app.toast.unwrap().text, "所选会话已变更，请重新选择");
+    }
+
+    #[test]
+    fn disk_column_and_breakdown_fit_small_and_large_screens() {
+        for width in [60, 80, 100, 132] {
+            let mut app = app();
+            app.sort_sessions(true);
+            let mut term = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+            assert!(text.contains("1 KB"), "missing size at {width}");
+            assert!(
+                text.contains("800 B") && text.contains("300 B"),
+                "missing details at {width}"
+            );
         }
     }
 }

@@ -46,11 +46,15 @@
 ---
 
 > [!IMPORTANT]
-> **数据只在本机：** teri 不联网，也没有后台进程。它只读取 Claude Code、Codex 和 OpenCode 自己写下的会话数据（OpenCode 的 SQLite 数据库以只读方式打开）。只有你在菜单里选择复制、移动、恢复或删除时，才会写入这些目录；删除前一定会先完整归档。
+> **数据与权限** 归档、搜索、L1 和 L2 交接包都在本机处理。L3 摘要和项目简报会调用你配置的模型客户端，跨客户端交接会把选定的上下文交给目标客户端。删除原生会话前会先归档并校验。
 
 ## 快速开始
 
-**需要：** Linux（x86_64 / arm64）或 macOS、Rust 稳定版，以及至少装了 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[Codex CLI](https://github.com/openai/codex) 或 [OpenCode](https://opencode.ai) 中的一个。日常用法见 [使用说明](docs/使用说明.md)。
+支持 Linux 和 macOS 的 x86_64、ARM64。需要至少一个能正常使用的 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[Codex CLI](https://github.com/openai/codex) 或 [OpenCode](https://opencode.ai)。日常用法见 [使用说明](docs/使用说明.md)。
+
+**直接安装**  从 [GitHub Releases](https://github.com/pentaoa/teri/releases/latest) 下载对应的 `.tar.gz` 和 `SHA256SUMS`。Linux 选 `unknown-linux-musl`，macOS 选 `apple-darwin`。Apple 芯片和其他 ARM64 机器选 `aarch64`，Intel 或 AMD 机器选 `x86_64`。核对 SHA-256 后解压，将其中的 `teri` 放到 PATH 里的目录，运行 `teri --version` 检查。
+
+**从源码安装**  需要 Rust 稳定版和 C 编译器。
 
 ```bash
 git clone https://github.com/pentaoa/teri.git
@@ -73,8 +77,8 @@ cargo install --path . --locked
 | --- | --- |
 | **项目** | 已管理的目录、会话数，以及归档状态（● 全部已归档 / ◐ 有新内容） |
 | **活动** | btop 风格的柱状图，显示所选项目近 N 天每天的消息数，宽度随窗口自适应 |
-| **会话** | `CL` / `CX` / `OC` 标签、标题、消息数、上下文水位（`▰▰▰▱▱ 72%`，⟳n 表示已原生压缩 n 次）、最近更新、大小和归档状态；Claude 标题依次取自定义标题、AI 标题、第一条提问，Codex 标题取线程名，OpenCode 标题取会话标题 |
-| **预览** | 所选会话的模型、分支、工具调用次数、当前上下文用量和压缩次数，以及最近几轮对话 |
+| **会话** | `CL` / `CX` / `OC` 标签、标题、消息数、上下文水位（`▰▰▰▱▱ 72%`，⟳n 表示已原生压缩 n 次）、最近更新、占用（原生数据加当前归档）和归档状态；Claude 标题依次取自定义标题、AI 标题、第一条提问，Codex 标题取线程名，OpenCode 标题取会话标题 |
+| **预览** | 所选会话的模型、分支、工具调用次数、当前上下文用量和压缩次数，以及最近几轮对话。底边列出原生、归档和合计大小 |
 | **全文** | 完整对话，按轮跳转，可切换是否显示工具调用和输出；原生压缩显示为分隔线和摘要；按 <kbd>p</kbd> 钉住消息 |
 | **操作菜单** | 回车打开：继续、上下文分析、跨产品转交、压缩后重开、瘦身后继续、压缩包、导出、复制或移动、归档、恢复、删除 |
 
@@ -180,7 +184,7 @@ teri 0.3 起把「上下文」当作一等公民：看得见、压得好、能�
 | 项目 | → 或 l | 进入该项目的会话列表 |
 | 会话 | → 或 l | 打开全文 |
 | 会话 / 全文 | ← 或 h | 回到上一层 |
-| 项目 | Enter | 项目菜单：查看会话、新建 Claude / Codex / OpenCode 会话、归档全部、自动归档开关、压缩策略、移出名单 |
+| 项目 | Enter | 项目菜单：查看会话、新建 Claude / Codex / OpenCode 会话、归档全部、自动归档开关、压缩策略、项目记忆、空间用量、移出名单 |
 | 会话 | Enter | 会话操作菜单 |
 | 菜单 | ↑ ↓ / Enter 或 → / Esc 或 ← | 选择 / 执行或进入子菜单 / 返回；数字键 1–9 直接跳到对应项 |
 | 确认框 | ← → / Enter / Esc | 在「取消」和「确定」之间切换 / 执行 / 取消；默认停在「取消」 |
@@ -199,6 +203,7 @@ teri 0.3 起把「上下文」当作一等公民：看得见、压得好、能�
 | 页面 | 按键 | 操作 |
 | --- | --- | --- |
 | 会话 | `/` | 搜索标题、会话 ID、客户端和模型，多个词同时匹配 |
+| 会话 | b | 按占用从大到小排序，再按恢复最近更新顺序 |
 | 会话 | c | 继续选中的会话 |
 | 会话 | t | 压缩后转到另一个产品继续 |
 | 会话 | z | 生成压缩包（L1 / L2 / L3） |
@@ -227,6 +232,7 @@ teri 0.3 起把「上下文」当作一等公民：看得见、压得好、能�
 | `teri add [目录]` | 加入管理名单 |
 | `teri rm [目录]` | 移出管理名单（不删除任何文件） |
 | `teri ls` | 项目、会话数、待归档数和最近活动 |
+| `teri sessions [目录] --sort size` | 按磁盘占用从大到小列出每条会话的原生、归档和合计大小，子会话单列 |
 | `teri sessions [目录]` | 列出项目下的会话：归档状态、客户端、ID、消息数、更新时间、大小、标题 |
 | `teri archive [--all] [--quiet]` | 归档当前项目（或全部项目）里有新内容的会话；只追加的会话只压缩新增部分 |
 | `teri ctx <会话ID>` | 上下文分析：用量、构成、最大的几条、能省下的、压缩记录 |
@@ -237,6 +243,7 @@ teri 0.3 起把「上下文」当作一等公民：看得见、压得好、能�
 | `teri rename <会话ID> <新标题>` | 改名，写回客户端自己的标题记录 |
 | `teri grep <关键词> [--all]` | 全文搜索 |
 | `teri stats [目录] [--all] [--days N]` | 用量统计 |
+| `teri prune --max-size 2G [--days N] [--all] [--yes]` | 按原生会话总大小预览清理，最旧优先，归档另计。项目菜单 →「空间用量」可查占用 |
 | `teri prune --days N [--all] [--yes]` | 清理 N 天没动过的会话（先归档；不加 `--yes` 只预览） |
 | `teri memory [--link]` | 项目记忆文件状态；`--link` 在 CLAUDE.md 加上 `@AGENTS.md` |
 | `teri brief [--write]` | 提炼项目简报；`--write` 写进 AGENTS.md 的 teri 区块 |
@@ -251,6 +258,7 @@ teri pack 3f2a91c0 --level 2
 teri grep "connection refused"
 teri stats --all --days 30
 teri prune --days 90          # 先看会删哪些
+teri prune --max-size 2G --days 30  # 以 2 GB 为目标，保护最近 30 天的会话
 # 每小时归档一次
 0 * * * * $HOME/.cargo/bin/teri archive --all --quiet
 ```
@@ -286,7 +294,7 @@ teri prune --days 90          # 先看会删哪些
 
 ## 工作原理
 
-teri 不运行常驻进程，也不使用异步运行时。启动时，后台线程列出 `~/.claude/projects/*/*.jsonl`（含 `subagents/`）、`~/.codex/sessions/**/rollout-*.jsonl(.zst)` 和 `~/.codex/archived_sessions/`。对缓存里没有、或大小和修改时间变了的文件，按行做轻量识别：先看行首的 `type` 字段，只解析消息和工具调用相关的行，跳过加密推理这类大块内容；多个文件并行处理。结果写入缓存，再与归档索引合并。OpenCode 的会话存在 SQLite 里，teri 只读打开数据库，用聚合查询取统计；归档时把一个会话导出成 JSONL，内容和 `opencode session export` 一致，恢复时交给 `opencode session import`。界面用 Ratatui 绘制，预览只读文件末尾 256 KB。
+teri 不运行常驻进程，也不使用异步运行时。启动时，后台线程列出 `~/.claude/projects/*/*.jsonl`（含 `subagents/`）、`~/.codex/sessions/**/rollout-*.jsonl(.zst)` 和 `~/.codex/archived_sessions/`。对缓存里没有、或大小和修改时间变了的文件，按行做轻量识别：先看行首的 `type` 字段，只解析消息和工具调用相关的行，跳过加密推理这类大块内容；多个文件并行处理。结果写入缓存，再与归档索引合并。OpenCode 的会话存在 SQLite 里，teri 只读打开数据库，用聚合查询取统计；归档时把一个会话导出成 JSONL，内容和 `opencode session export` 一致，恢复时交给 `opencode session import`。界面用 Ratatui 绘制，右下角预览在选中会话后由后台读取和排版，普通日志从末尾分块向前找最近 14 条消息。快速滚动时跳过中间项，最近 16 个预览可复用，重新扫描时清空缓存。
 
 上下文分析和压缩包从同一条事件流出发：三家的原生记录被统一成提问、回复、思考、工具调用、工具输出、注入内容、压缩这几类，每条带估算的 token 数（中日韩字符按 1 个、其余按 4 字节 1 个估算），有实测用量时按实测值缩放。归档 Claude / Codex 这类只追加的日志时，先核对旧归档对应的前缀 SHA-256，一致就只把新增部分压成一个新的 gzip 段接在后面。
 
@@ -392,7 +400,7 @@ src/util.rs                    时间、原子写、密钥遮盖、UUID
 - [x] `teri ctx`、`teri pack`、`teri slim`
 - [x] `teri stats`、`teri fork`、`teri grep`、`teri rename`、`teri prune`、`teri brief`、`teri memory`
 - [x] 清理：按天数清理旧会话（`teri prune`），Claude 的 `cleanupPeriodDays` 可在压缩策略面板里设
-- [ ] 按空间上限清理
+- [x] 按空间上限清理（`teri prune --max-size 2G`）
 - [x] 增量归档
 
 ## 开发

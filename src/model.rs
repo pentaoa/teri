@@ -8,7 +8,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------- clients
@@ -263,12 +263,46 @@ pub struct Session {
 }
 
 impl Session {
+    /// An archive-only session retains the original length for restore metadata.
+    /// Only live data and the current gzip payload contribute to this figure.
+    pub fn storage_bytes(&self) -> u64 {
+        self.arch_size
+            .saturating_add(if self.path.is_some() { self.size } else { 0 })
+    }
+
+    fn size_label(&self, bytes: u64) -> String {
+        let est = self.client == Client::OpenCode && self.path.is_some();
+        format!("{}{}", if est { "≈" } else { "" }, human_size(bytes))
+    }
+
+    pub fn storage_label(&self) -> String {
+        self.size_label(self.storage_bytes())
+    }
+
+    pub fn storage_parts(&self) -> String {
+        let native = if self.path.is_some() {
+            self.size_label(self.size)
+        } else {
+            "—".into()
+        };
+        let archive = if self.arch == Arch::None {
+            "—".into()
+        } else {
+            human_size(self.arch_size)
+        };
+        format!("原生 {native}  归档 {archive}")
+    }
+
+    pub fn storage_breakdown(&self) -> String {
+        format!("{}  合计 {}", self.storage_parts(), self.storage_label())
+    }
+
     pub fn key(&self) -> String {
         format!("{}:{}", self.client.key(), self.meta.id)
     }
     pub fn short_id(&self) -> &str {
         let id = &self.meta.id;
-        &id[..id.len().min(8)]
+        &id[..id.floor_char_boundary(id.len().min(8))]
     }
     pub fn title(&self) -> String {
         if self.meta.title.trim().is_empty() {
@@ -306,29 +340,9 @@ impl Session {
         }
         Ok(Box::new(r))
     }
-    /// Only the last `bytes` of the native file (fast preview); falls back to the whole archive.
-    pub fn tail_reader(&self, bytes: u64) -> R<Box<dyn BufRead>> {
-        if self.client == Client::OpenCode {
-            return self.reader();
-        }
-        if let Some(p) = self.path.as_ref().filter(|p| !is_zst_path(p)) {
-            if let Ok(mut f) = fs::File::open(p) {
-                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                if len > bytes {
-                    f.seek(SeekFrom::Start(len - bytes)).ctx("seek")?;
-                    let mut r = BufReader::with_capacity(1 << 16, f);
-                    let mut skip = Vec::new();
-                    r.read_until(b'\n', &mut skip).ctx("read")?;
-                    return Ok(Box::new(r));
-                }
-                return Ok(Box::new(BufReader::new(f)));
-            }
-        }
-        self.reader()
-    }
 }
 
-fn is_zst_path(p: &Path) -> bool {
+pub fn is_zst_path(p: &Path) -> bool {
     p.extension().is_some_and(|e| e == "zst")
 }
 
@@ -568,6 +582,7 @@ pub fn scan() -> Vec<Session> {
     let _ = write_json(&cache_path(), &nc);
     // OpenCode lives in SQLite; its aggregate query is fast enough to run every time
     sessions.extend(crate::opencode::scan());
+    sessions.retain(|s| valid_id(&s.meta.id));
 
     // archive state
     let arch = archive_index();
@@ -610,6 +625,9 @@ pub fn session_at(c: Client, p: &Path) -> R<Session> {
         HashMap::new()
     };
     let meta = read_meta(c, p, &titles)?;
+    if !valid_id(&meta.id) {
+        return Err("无效的会话 ID".into());
+    }
     let mut s = Session {
         client: c,
         path: Some(p.to_path_buf()),
@@ -957,7 +975,7 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         m.id = if c == Client::Codex && stem.len() >= 36 {
-            stem[stem.len() - 36..].to_string()
+            stem[stem.ceil_char_boundary(stem.len() - 36)..].to_string()
         } else {
             stem
         };
@@ -991,6 +1009,10 @@ pub struct ArchMeta {
     pub meta: Meta,
 }
 
+fn valid_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..") && !id.contains(['/', '\0'])
+}
+
 pub fn archive_root() -> PathBuf {
     data_dir().join("archive")
 }
@@ -1008,7 +1030,16 @@ pub fn archive_index() -> HashMap<(Client, String), ArchMeta> {
             for e in rd.flatten() {
                 let p = e.path();
                 if p.extension().is_some_and(|x| x == "json") {
-                    if let Ok(Some(a)) = read_json::<ArchMeta>(&p) {
+                    if let Ok(Some(mut a)) = read_json::<ArchMeta>(&p) {
+                        if !valid_id(&a.meta.id) || a.client != c || p != archive_meta_file(c, &a.meta.id) {
+                            continue;
+                        }
+                        // A stale sidecar can outlive the gzip file. Stat during the
+                        // background scan, never while painting or scrolling.
+                        let Ok(md) = fs::metadata(archive_file(c, &a.meta.id)) else {
+                            continue;
+                        };
+                        a.gz_size = md.len();
                         m.insert((c, a.meta.id.clone()), a);
                     }
                 }
@@ -1038,12 +1069,50 @@ pub fn archive_bytes() -> u64 {
 /// Copy the native file into the archive (gzip, fsync, atomic rename).
 /// Returns Ok(false) when the archive is already current.
 pub fn archive(s: &Session) -> R<bool> {
-    let Some(src) = &s.path else { return Ok(false) };
-    if s.arch == Arch::Current {
+    if s.path.is_none() || s.arch == Arch::Current {
         return Ok(false);
+    }
+    let _guard = archive_lock(s)?;
+    write_archive(s)?;
+    Ok(true)
+}
+
+// Background archiving, hooks and manual cleanup may overlap. Keep the
+// archive and its metadata together until the source has been removed.
+fn archive_lock(s: &Session) -> R<fs::File> {
+    if !valid_id(&s.meta.id) {
+        return Err("无效的会话 ID".into());
     }
     let dir = archive_root().join(s.client.key());
     mkdir_private(&dir).ctx("create archive dir")?;
+    let guard = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(".archive.lock"))
+        .ctx("打开归档锁")?;
+    guard.lock().ctx("锁定归档")?;
+    Ok(guard)
+}
+
+pub fn archive_for_delete(s: &Session) -> R<fs::File> {
+    let guard = archive_lock(s)?;
+    if s.client == Client::OpenCode {
+        crate::opencode::check_before_delete(&s.meta.id, s.mtime)?;
+    } else {
+        let src = s.path.as_ref().ok_or("没有原生会话")?;
+        let md = fs::metadata(src).ctx("stat")?;
+        if (md.len(), mtime_ms(&md)) != (s.size, s.mtime) {
+            return Err("扫描后会话已更新，先不删".into());
+        }
+    }
+    write_archive(s)?;
+    verify_before_delete(s)?;
+    Ok(guard)
+}
+
+fn write_archive(s: &Session) -> R<()> {
+    let src = s.path.as_ref().ok_or("没有原生会话")?;
+    let dir = archive_root().join(s.client.key());
     let (data, size, mtime) = if s.client == Client::OpenCode {
         // size / mtime are the session's own (bytes in the database, time_updated)
         (crate::opencode::jsonl(&s.meta.id)?, s.size, s.mtime)
@@ -1054,6 +1123,9 @@ pub fn archive(s: &Session) -> R<bool> {
         // Snapshot exactly `size` bytes; a writer may still be appending.
         let mut data = Vec::with_capacity(size as usize);
         (&mut f).take(size).read_to_end(&mut data).ctx("read")?;
+        if data.len() as u64 != size {
+            return Err("归档时会话文件变短，请重新扫描".into());
+        }
         (data, size, mtime)
     };
     let tmp = dir.join(format!(".{}.tmp{}", s.meta.id, std::process::id()));
@@ -1092,9 +1164,14 @@ pub fn archive(s: &Session) -> R<bool> {
     };
     // A shrunken or rewritten source must not silently replace the old archive.
     if let Some(old) = &old {
-        if size < old.size || rewritten {
-            let keep = dir.join(format!("{}.{}.jsonl.gz", s.meta.id, compact_stamp(old.archived_at)));
-            let _ = fs::rename(&dst, keep);
+        if (size < old.size || rewritten) && dst.exists() {
+            let keep = dir.join(format!(
+                "{}.{}.{}.jsonl.gz",
+                s.meta.id,
+                compact_stamp(old.archived_at),
+                rand_hex(4)
+            ));
+            fs::hard_link(&dst, keep).ctx("保留旧归档")?;
         }
     }
     fs::rename(&tmp, &dst).ctx("rename")?;
@@ -1121,11 +1198,37 @@ pub fn archive(s: &Session) -> R<bool> {
     if let Ok(d) = fs::File::open(&dir) {
         let _ = d.sync_all();
     }
-    Ok(true)
+    Ok(())
+}
+
+/// Validate just this archive before removing a native session. In particular,
+/// an incremental archive may have inherited a damaged earlier gzip member.
+fn verify_before_delete(s: &Session) -> R<()> {
+    let a: ArchMeta = read_json(&archive_meta_file(s.client, &s.meta.id))?.ok_or("归档后没找到归档记录")?;
+    if (s.size, s.mtime) != (a.size, a.mtime) {
+        return Err("扫描后会话已更新，先不删".into());
+    }
+    let f = fs::File::open(archive_file(s.client, &s.meta.id)).ctx("打开归档")?;
+    let mut digest = Sha256::new();
+    io::copy(&mut GzDecoder::new(f), &mut digest).ctx("校验归档")?;
+    if hex(&digest.finalize()) != a.sha256 {
+        return Err("归档校验失败，先不删".into());
+    }
+    if s.client == Client::OpenCode {
+        return crate::opencode::check_before_delete(&s.meta.id, s.mtime);
+    }
+    let path = s.path.as_ref().ok_or("会话已不存在")?;
+    let (hash, size) = sha256_file(path).ctx("校验原生会话")?;
+    let md = fs::metadata(path).ctx("stat")?;
+    if (md.len(), mtime_ms(&md)) != (a.size, a.mtime) || hash != a.sha256 || size != a.size {
+        return Err("会话还在写入，先不删".into());
+    }
+    Ok(())
 }
 
 /// Put an archived session back where its client will find it.
 pub fn restore(s: &Session) -> R<PathBuf> {
+    let _guard = archive_lock(s)?;
     let a: ArchMeta = read_json(&archive_meta_file(s.client, &s.meta.id))?.ok_or("没有找到归档记录")?;
     let dst = PathBuf::from(&a.src);
     if s.client == Client::OpenCode {
@@ -1200,9 +1303,23 @@ mod tests {
         let second = fs::metadata(archive_file(Client::Claude, "t1")).unwrap().len();
         // the first member is kept byte for byte; a small second member follows
         assert!(second > first && second < first + 64);
+        let before_rewrite = mk();
+        verify_before_delete(&before_rewrite).unwrap();
         let mut s = mk();
         s.path = None;
         assert_eq!(read_all(&s).unwrap(), fs::read(&src).unwrap());
+        // A same-size rewrite may retain the old timestamp on coarse filesystems.
+        let modified = fs::metadata(&src).unwrap().modified().unwrap();
+        let mut changed = fs::read(&src).unwrap();
+        changed[2] = b'z';
+        fs::write(&src, changed).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(verify_before_delete(&before_rewrite).is_err());
         // a rewritten source starts a fresh archive and keeps the old one aside
         fs::write(&src, "{\"c\":3}\n".repeat(1200)).unwrap();
         assert!(archive(&mk()).unwrap());
@@ -1214,11 +1331,25 @@ mod tests {
             .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("t1.2"))
             .count();
         assert_eq!(kept, 1);
+        assert!(verify_before_delete(&before_rewrite).is_err());
+        // A damaged gzip member must prevent removal, even if its index still matches.
+        let original = fs::read(&src).unwrap();
+        fs::write(archive_file(Client::Claude, "t1"), b"broken").unwrap();
+        assert!(crate::ops::delete(&mk()).is_err());
+        assert_eq!(fs::read(&src).unwrap(), original);
         std::env::remove_var("TERI_HOME");
         let _ = fs::remove_dir_all(&home);
     }
 
     use super::*;
+    #[test]
+    fn session_ids_stay_in_one_component() {
+        for id in ["", ".", "..", "one/two", "/absolute", "bad\0id"] {
+            assert!(!valid_id(id));
+        }
+        assert!(valid_id("agent-123"));
+    }
+
     #[test]
     fn top_level_type() {
         assert_eq!(

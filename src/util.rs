@@ -63,6 +63,19 @@ impl Args {
         }
         a
     }
+    pub fn check_options(&self, opts: &[&str], flags: &[&str]) -> R<()> {
+        for (name, _) in &self.opts {
+            if !opts.contains(&name.as_str()) || self.all(name).len() > 1 {
+                return Err(format!("未知或重复的参数 --{name}"));
+            }
+        }
+        for name in &self.flags {
+            if !flags.contains(&name.as_str()) {
+                return Err(format!("未知参数或缺少值 --{name}"));
+            }
+        }
+        Ok(())
+    }
     pub fn opt(&self, k: &str) -> Option<&str> {
         self.opts.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
     }

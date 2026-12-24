@@ -155,7 +155,7 @@ fn scan_inner() -> R<Vec<Session>> {
         }
     }
     let mut st = c
-        .prepare("select session_id, count(*), sum(length(data)) from session_part group by session_id")
+        .prepare("select session_id, count(*), sum(length(cast(data as blob))) from session_part group by session_id")
         .ctx("query parts")?;
     let rows = st
         .query_map([], |r| {
@@ -194,7 +194,7 @@ fn scan_inner() -> R<Vec<Session>> {
         }
     }
     let mut st = c
-        .prepare("select session_id, sum(length(data)) from session_message group by session_id")
+        .prepare("select session_id, sum(length(cast(data as blob))) from session_message group by session_id")
         .ctx("query sizes")?;
     let rows = st
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
@@ -362,7 +362,13 @@ fn m_time(m: &Map<String, Value>) -> i64 {
 
 /// One session as JSONL (see the module comment).
 pub fn jsonl(id: &str) -> R<Vec<u8>> {
-    let c = open()?;
+    let mut c = open()?;
+    // Read the session, messages and parts from one SQLite snapshot.
+    let tx = c.transaction().ctx("开始读取 OpenCode 会话")?;
+    export_snapshot(&tx, id)
+}
+
+fn export_snapshot(c: &Connection, id: &str) -> R<Vec<u8>> {
     let mut buf: Vec<u8> = Vec::new();
     let mut push = |v: Value| {
         buf.extend_from_slice(v.to_string().as_bytes());
@@ -392,8 +398,12 @@ pub fn jsonl(id: &str) -> R<Vec<u8>> {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
         })
         .ctx("query parts")?;
-    for (mid, t, data) in rows.flatten() {
-        let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+    for row in rows {
+        let (mid, t, data) = row.ctx("读取 OpenCode 消息内容")?;
+        let v: Value = serde_json::from_str(&data).ctx("解析 OpenCode 消息内容")?;
+        if !v.is_object() {
+            return Err(format!("OpenCode 消息 {mid} 的内容格式无效"));
+        }
         parts.entry(mid).or_default().push((t, v));
     }
     let mut st = c
@@ -404,14 +414,12 @@ pub fn jsonl(id: &str) -> R<Vec<u8>> {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
         })
         .ctx("query messages")?;
-    for (mid, ty, data) in rows.flatten() {
+    for row in rows {
+        let (mid, ty, data) = row.ctx("读取 OpenCode 消息")?;
+        let d: Map<String, Value> = serde_json::from_str(&data).ctx("解析 OpenCode 消息")?;
         let mut m = Map::new();
         m.insert("id".into(), Value::String(mid.clone()));
-        if let Ok(Value::Object(d)) = serde_json::from_str::<Value>(&data) {
-            for (k, v) in d {
-                m.insert(k, v);
-            }
-        }
+        m.extend(d);
         m.insert("type".into(), Value::String(ty));
         let mut own = parts.remove(&mid).unwrap_or_default();
         // Imported sessions keep parts inline; emit them as part lines like the rest.
@@ -433,6 +441,9 @@ pub fn jsonl(id: &str) -> R<Vec<u8>> {
                 push(json!({"kind": "tool_output", "message_id": mid, "time": t, "text": out, "error": failed}));
             }
         }
+    }
+    if !parts.is_empty() {
+        return Err("OpenCode 有未关联到消息的内容，无法完整导出".into());
     }
     Ok(buf)
 }
@@ -474,14 +485,12 @@ pub fn to_import(jsonl: &[u8]) -> R<Value> {
     Ok(json!({"info": info, "messages": msgs}))
 }
 
-fn exists(id: &str) -> bool {
-    open()
-        .ok()
-        .and_then(|c| {
-            c.query_row("select 1 from session_v2 where id = ?1", [id], |_| Ok(()))
-                .ok()
+fn exists(id: &str) -> R<bool> {
+    open()?
+        .query_row("select exists(select 1 from session_v2 where id = ?1)", [id], |row| {
+            row.get(0)
         })
-        .is_some()
+        .ctx("检查 OpenCode 会话是否存在")
 }
 
 fn run(args: &[&str], cwd: Option<&str>) -> R<String> {
@@ -504,7 +513,7 @@ fn run(args: &[&str], cwd: Option<&str>) -> R<String> {
 
 /// `opencode session import` the archived copy.
 pub fn restore(id: &str, jsonl: &[u8]) -> R<()> {
-    if exists(id) {
+    if exists(id)? {
         return Err(format!("OpenCode 里已有会话 {id}，未覆盖"));
     }
     let v = to_import(jsonl)?;
@@ -517,8 +526,26 @@ pub fn restore(id: &str, jsonl: &[u8]) -> R<()> {
     let r = run(&["session", "import", &f.to_string_lossy()], dir.as_deref());
     let _ = std::fs::remove_file(&f);
     r?;
-    if !exists(id) {
+    if !exists(id)? {
         return Err("opencode 导入后仍找不到这个会话".into());
+    }
+    Ok(())
+}
+
+pub fn check_before_delete(id: &str, expected: i64) -> R<()> {
+    let c = open()?;
+    let (updated, children): (i64, bool) = c
+        .query_row(
+            "select time_updated, exists(select 1 from session_v2 where parent_id = ?1) from session_v2 where id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ctx("检查 OpenCode 会话")?;
+    if updated != expected {
+        return Err("OpenCode 会话还在更新，先不删".into());
+    }
+    if children {
+        return Err("仍有 OpenCode 子会话，避免连带删除，先跳过".into());
     }
     Ok(())
 }
@@ -526,7 +553,7 @@ pub fn restore(id: &str, jsonl: &[u8]) -> R<()> {
 /// `opencode session delete` (the caller archives first).
 pub fn delete(id: &str) -> R<()> {
     run(&["session", "delete", id], None)?;
-    if exists(id) {
+    if exists(id)? {
         return Err("opencode 删除后会话仍在".into());
     }
     Ok(())
@@ -572,6 +599,33 @@ pub fn rename(id: &str, title: &str) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_rejects_incomplete_sessions() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "
+            create table session_v2(id);
+            create table session_part(session_id, message_id, time_created, ordinal, data);
+            create table session_message(session_id, id, seq, type, data);
+            insert into session_v2 values ('s');
+            insert into session_message values ('s', 'm', 1, 'user', '{}');
+            insert into session_part values ('s', 'm', 1, 1, '{}');
+        ",
+        )
+        .unwrap();
+        assert!(export_snapshot(&db, "s").is_ok());
+        for sql in [
+            "update session_part set data = null",
+            "update session_part set data = 'invalid'",
+            "update session_part set data = '{}', message_id = 'orphan'",
+            "update session_part set message_id = 'm'; update session_message set data = 'invalid'",
+            "update session_message set data = null",
+        ] {
+            db.execute_batch(sql).unwrap();
+            assert!(export_snapshot(&db, "s").is_err(), "{sql}");
+        }
+    }
+
     #[test]
     fn fold_parts_into_messages() {
         let l = concat!(

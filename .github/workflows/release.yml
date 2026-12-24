@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install musl tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+      - name: Test and build
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          cargo +stable test --locked --all-targets --target "$TARGET"
+          cargo +stable build --locked --release --target "$TARGET"
+      - name: Check version and package
+        run: |
+          bin="target/$TARGET/release/teri"
+          test "$("$bin" --version)" = "teri ${GITHUB_REF_NAME#v}"
+          dist="teri-$GITHUB_REF_NAME-$TARGET"
+          mkdir "$dist"
+          cp "$bin" README.md README.en.md CHANGELOG.md LICENSE "$dist/"
+          cp -R docs "$dist/"
+          tar -czf "$dist.tar.gz" "$dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: teri-${{ matrix.target }}
+          path: teri-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: teri-*
+          path: packages
+          merge-multiple: true
+      - name: Publish all four packages together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd packages
+          for target in {x86_64,aarch64}-{unknown-linux-musl,apple-darwin}; do
+            test -s "teri-$GITHUB_REF_NAME-$target.tar.gz"
+          done
+          sha256sum *.tar.gz > SHA256SUMS
+          awk -v tag="$GITHUB_REF_NAME" '/^## / { if (found) exit; found = ($2 == tag); next } found' ../CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS \
+            --verify-tag --title "teri $GITHUB_REF_NAME" --notes-file notes.md

@@ -6,7 +6,7 @@ use crate::util::*;
 use regex::Regex;
 use serde_json::Value;
 use std::fs;
-use std::io::BufRead;
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -24,31 +24,27 @@ impl Msg {
     }
 }
 
+fn message(c: Client, line: &[u8], tools: bool, lim: parse::Limits) -> Option<Msg> {
+    let v = serde_json::from_slice::<Value>(line).ok()?;
+    let p = parse::parse(c.key(), &v, lim);
+    let keep = match p.kind.as_str() {
+        "message" | "summary" | "compaction" | "compact_mark" => true,
+        "tool_call" | "tool_result" | "reasoning" => tools,
+        _ => false,
+    };
+    (keep && !p.text.trim().is_empty()).then_some(Msg {
+        role: p.role,
+        kind: p.kind,
+        text: p.text,
+        ts: p.ts,
+    })
+}
+
 fn collect(c: Client, r: Box<dyn BufRead>, tools: bool, lim: parse::Limits) -> Vec<Msg> {
-    let mut out = vec![];
-    for l in r.split(b'\n').map_while(Result::ok) {
-        if l.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_slice::<Value>(&l) else {
-            continue;
-        };
-        let p = parse::parse(c.key(), &v, lim);
-        let keep = match p.kind.as_str() {
-            "message" | "summary" | "compaction" | "compact_mark" => true,
-            "tool_call" | "tool_result" | "reasoning" => tools,
-            _ => false,
-        };
-        if keep && !p.text.trim().is_empty() {
-            out.push(Msg {
-                role: p.role,
-                kind: p.kind,
-                text: p.text,
-                ts: p.ts,
-            });
-        }
-    }
-    out
+    r.split(b'\n')
+        .map_while(Result::ok)
+        .filter_map(|l| message(c, &l, tools, lim))
+        .collect()
 }
 
 pub fn messages(s: &Session, tools: bool) -> R<Vec<Msg>> {
@@ -154,23 +150,75 @@ pub fn search(all: &[Session], which: &[usize], q: &str, limit: usize) -> Vec<Hi
     hits
 }
 
-/// The last few messages, read from the tail of the file only.
-pub fn tail(s: &Session, n: usize) -> R<Vec<Msg>> {
-    let lim = parse::Limits {
-        msg: 6_000,
-        tool: 300,
-        args: 200,
-    };
-    let mut bytes = 256 * 1024;
-    loop {
-        let m = collect(s.client, s.tail_reader(bytes)?, false, lim);
-        let whole = s.path.is_none() || bytes >= s.size;
-        if m.len() >= n || whole {
-            let k = m.len().saturating_sub(n);
-            return Ok(m[k..].to_vec());
+const PREVIEW: parse::Limits = parse::Limits {
+    msg: 6_000,
+    tool: 300,
+    args: 200,
+};
+
+/// Scan plain logs backwards. A line can span any number of blocks, including
+/// a split UTF-8 character. Only the unfinished line is carried between reads.
+fn reverse_tail(mut file: impl Read + Seek, c: Client, n: usize, cancelled: &impl Fn() -> bool) -> R<Vec<Msg>> {
+    let mut end = file.seek(SeekFrom::End(0)).ctx("seek")?;
+    let mut block = vec![0; 64 * 1024];
+    let mut partial = Vec::new();
+    let mut out = Vec::new();
+    while end > 0 && out.len() < n && !cancelled() {
+        let len = end.min(block.len() as u64) as usize;
+        end -= len as u64;
+        file.seek(SeekFrom::Start(end)).ctx("seek")?;
+        file.read_exact(&mut block[..len]).ctx("read")?;
+        let mut lines = block[..len].rsplit(|&b| b == b'\n').peekable();
+        while let Some(line) = lines.next() {
+            if end > 0 && lines.peek().is_none() {
+                partial.extend(line.iter().rev().copied());
+                break;
+            }
+            let line = if partial.is_empty() {
+                line
+            } else {
+                partial.extend(line.iter().rev().copied());
+                partial.reverse();
+                &partial
+            };
+            if let Some(m) = message(c, line, false, PREVIEW) {
+                out.push(m);
+                if out.len() == n {
+                    break;
+                }
+            }
+            partial.clear();
         }
-        bytes *= 4;
     }
+    out.reverse();
+    Ok(out)
+}
+
+pub fn tail(s: &Session, n: usize, cancelled: impl Fn() -> bool) -> R<Vec<Msg>> {
+    if s.client != Client::OpenCode {
+        if let Some(p) = s.path.as_ref().filter(|p| !is_zst_path(p)) {
+            if let Ok(f) = fs::File::open(p) {
+                return reverse_tail(f, s.client, n, &cancelled);
+            }
+        }
+    }
+    // Archives, zstd and database exports are sequential. Read at most once.
+    let mut r = s.reader()?;
+    let mut out = std::collections::VecDeque::new();
+    let mut line = Vec::new();
+    while !cancelled() {
+        line.clear();
+        if r.read_until(b'\n', &mut line).ctx("read")? == 0 {
+            break;
+        }
+        if let Some(m) = message(s.client, &line, false, PREVIEW) {
+            out.push_back(m);
+            if out.len() > n {
+                out.pop_front();
+            }
+        }
+    }
+    Ok(out.into())
 }
 
 pub fn role_label(c: Client, m: &Msg) -> &'static str {
@@ -636,26 +684,9 @@ pub fn delete(s: &Session) -> R<()> {
     let Some(p) = &s.path else {
         return Err("这个会话只剩归档了".into());
     };
+    let _guard = archive_for_delete(s)?;
     if s.client == Client::OpenCode {
-        let mut cur = s.clone();
-        cur.arch = Arch::Stale;
-        archive(&cur)?;
-        let idx = archive_index();
-        let a = idx.get(&(s.client, s.meta.id.clone())).ok_or("归档后没找到归档记录")?;
-        if a.mtime != s.mtime {
-            return Err("会话还在更新，先不删".into());
-        }
         return crate::opencode::delete(&s.meta.id);
-    }
-    // always re-archive so the archive holds exactly the bytes being deleted
-    let mut cur = s.clone();
-    cur.arch = Arch::Stale;
-    archive(&cur)?;
-    let idx = archive_index();
-    let a = idx.get(&(s.client, s.meta.id.clone())).ok_or("归档后没找到归档记录")?;
-    let md = fs::metadata(p).ctx("stat")?;
-    if a.size != md.len() {
-        return Err("会话还在写入，归档和原文件不一致，先不删".into());
     }
     fs::remove_file(p).ctx(format!("删除 {}", p.display()))?;
     Ok(())
@@ -792,6 +823,48 @@ pub fn new_cmd(client: Client, dir: &str, prompt: Option<&str>) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tail_keeps_order_across_blocks_and_ignores_tools_and_partial_json() {
+        let line = |text: &str| serde_json::json!({"type":"user","message":{"content":text}}).to_string();
+        let big = serde_json::json!({"type":"assistant","padding":"测".repeat(60_000),
+            "message":{"content":"答案"}})
+        .to_string();
+        let data = [
+            line("old"),
+            line("first"),
+            big,
+            r#"{"type":"progress"}"#.into(),
+            line("last"),
+            "{".into(),
+        ]
+        .join("\n");
+        let r = std::io::Cursor::new(data.as_bytes());
+        let out = reverse_tail(r, Client::Claude, 3, &|| false).unwrap();
+        assert_eq!(
+            out.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            ["first", "答案", "last"]
+        );
+        let r = std::io::Cursor::new(data.as_bytes());
+        assert!(reverse_tail(r, Client::Claude, 3, &|| true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tail_stops_before_unnecessary_blocks() {
+        let data = format!(
+            "{}\n{}",
+            " ".repeat(130_000),
+            r#"{"type":"user","message":{"content":"last"}}"#
+        );
+        let reads = std::cell::Cell::new(0);
+        let out = reverse_tail(std::io::Cursor::new(data), Client::Claude, 1, &|| {
+            reads.set(reads.get() + 1);
+            false
+        })
+        .unwrap();
+        assert_eq!(reads.get(), 1);
+        assert_eq!(out[0].text, "last");
+    }
+
     #[test]
     fn path_rewrite_respects_boundaries() {
         let re = rewrite_path_re("/home/u/p");

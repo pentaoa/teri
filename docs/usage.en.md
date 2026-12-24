@@ -28,6 +28,16 @@ Press → on a project to open its sessions, and → on a session to open the re
 
 Sessions without a single prompt are not listed.
 
+### Inspect storage and clean up by hand
+
+The storage column (占用) adds the native data and the current compressed archive. The bottom of the preview shows both sizes. A dash means the copy is absent. OpenCode stores messages in a shared database, so ≈ marks an estimate based on message and part bytes.
+
+1. Press `b` in the list for largest first, then press it again for newest first. You can also open the sorted list from Storage usage in the project menu.
+2. Review the preview and press `d`. The confirmation defaults to Cancel. Confirming updates and verifies the archive before removing the native session. The archive stays, so the disk space freed can be smaller than the total shown.
+3. Press `r` to refresh. Each child session has a separate size in its parent's menu. Run `teri sessions --sort size` for a flat ranking that includes children.
+
+Sizes use file lengths and exclude historical archive copies, indexes, handoff packs and exports.
+
 ## Reading
 
 - ↑ ↓ scroll one line; PgUp / PgDn scroll a page; Home / End jump to the start or end.
@@ -44,6 +54,17 @@ Press Enter on a session and choose 继续这个会话 (resume), or press `c`. t
 A session whose original file is gone (◌) has to be restored from the archive before you can resume it.
 
 ## Compressing and handing off
+
+### From Claude Code to Codex (GPT)
+
+1. Check that `codex` works locally. Run `teri` in the project and select the `CL` session in the list. Press Esc first if you are in the full reader.
+2. Press `t` or choose “Compress and continue in Codex” from the Enter menu. Check the target in the preview title.
+3. Press `2` for L2. Wait for the preview, scroll with ↑ ↓ and check the goal, progress and next steps. Press `e` to edit or Esc to cancel.
+4. Press Enter. teri opens a new Codex session in the project directory and asks it to read the pack, recap the task and wait for confirmation. Review its recap before continuing.
+
+The original Claude conversation stays intact. Codex uses its configured model and receives the path to the pack. Use `z` to generate a file without starting Codex.
+
+### Handoff options
 
 When a session has grown too long, or you want to continue in the other product:
 
@@ -146,6 +167,10 @@ CLI: `teri memory [--link]`, `teri brief [--write]`.
 
 - `teri stats [dir] [--all] [--days N]`: per client, sessions (subagents included), messages, input / cached / output tokens, the cost OpenCode records, the last 14 days and the most expensive sessions. Tokens come from each client's own records; Claude and Codex don't record cost and teri doesn't estimate it.
 - `teri prune --days N [--all]`: lists sessions untouched for N days; with `--yes` each is archived in full, checked, then deleted from its original place. You can still restore it from teri.
+- Open Storage usage in the project menu to see native usage per client, the total and the size of current archives. Counts include child sessions regardless of list filters.
+- `teri prune --max-size 2G` previews the oldest sessions needed to bring the project's native usage down to 2 GB. With `--all`, all managed projects share one budget. Sizes use positive integers and powers of 1024, such as `512M` or `2G`.
+- `teri prune --max-size 2G --days 30` protects the last 30 days. Undated sessions are also protected, so the target may be unreachable. Review the list and add `--yes` for a single cleanup run.
+- Archives use additional disk space. OpenCode usage estimates message and part data in bytes. The SQLite file may retain its size. Removal is skipped if verification fails, the source changes or an OpenCode session still has children.
 - Claude deletes old transcripts after 30 days by default. "Claude transcript retention" in the policy panel sets `cleanupPeriodDays`.
 
 ## Export
@@ -204,6 +229,7 @@ teri rename <session-id> <title>    rename
 teri grep <words>       full-text search
 teri stats              usage stats
 teri prune --days N     clean up old sessions (--yes to act)
+teri prune --max-size 2G  preview cleanup by total native size
 teri memory / brief     project memory
 teri statusline         Claude status line
 teri --version
