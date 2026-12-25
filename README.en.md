@@ -95,7 +95,7 @@ Since 0.3, teri treats context as a first-class thing: you can see it, compress 
 | **Context gauge** | Reads the token usage each client records (Claude's `usage`, Codex's `token_count`, OpenCode's `tokens`) and shows it as a share of the window |
 | **Context analysis** | Press <kbd>i</kbd>: what the live context is made of (tool output, tool calls, thinking, injected instructions…), split by tool, the largest items, and what could be saved (files read again and again, huge outputs) |
 | **Compaction timeline** | Recognises each client's native compaction record (Claude `compact_boundary`, Codex `compacted`, OpenCode `compaction`) and shows the pre-compaction token count and the summary in the reader |
-| **Tiered packs** | Press <kbd>z</kbd>, or pick a hand-off action, to open a preview. ← → choose a level and show tokens before and after:<br>**L1 Trimmed conversation**: starts from the native compaction summary and adds the conversation since then. Each tool call takes one line and errors are kept<br>**L2 Structured**: no model call. Goal, todos, files changed, commands and their results, recent errors and Git state, taken from the tool calls<br>**L3 Model summary**: your own `claude -p` or `codex exec` writes the hand-off (no tools, no saved session). Results are cached per session |
+| **Tiered packs** | Press <kbd>z</kbd>, or pick a hand-off action, to open a preview. ← → choose a level and show tokens before and after:<br>**L1 Trimmed conversation**: starts from the native compaction summary and adds the conversation since then. Each tool call takes one line and errors are kept<br>**L2 Structured**: no model call. Goal, todos, files changed, commands and their results, recent errors and Git state, taken from the tool calls<br>**L3 Model summary**: your own `claude -p` or `codex exec` writes the hand-off (no tools, no saved session). The preview only reads cached summaries. Press Enter on L3 to generate a missing summary |
 | **Pins** | Press <kbd>p</kbd> in the reader. Pinned messages are kept verbatim in every pack, and the compaction hooks put them back afterwards |
 | **Slim and continue** | Copies the session into a new one in which every tool output over 1.5k tokens becomes a one-line note, then resumes it natively. The original is untouched (Claude, Codex) |
 | **Compaction policy** | Project menu → "Compaction policy…": set auto-compaction on/off and its trigger point for all three clients, per project or globally. teri always backs a config file up before writing it |
@@ -107,7 +107,7 @@ Since 0.3, teri treats context as a first-class thing: you can see it, compress 
 | **Edit before hand-off** | Press <kbd>e</kbd> in the pack preview to open the current level in `$EDITOR`; Enter then uses your edited version |
 | **Fork from any turn** | Press <kbd>f</kbd> in the reader to fork a new session that keeps everything up to that turn. OpenCode uses its own `session.fork`; at the last turn Claude uses `--fork-session` and Codex `codex fork`; mid-way, teri writes a truncated copy |
 | **Merge sessions into one hand-off** | Press <kbd>Space</kbd> to mark sessions, then "Merge the marked sessions" in the menu: each session's structured state and last turns go into one pack |
-| **No pack text on the command line** | Packs no longer show up in `ps`: Claude gets the file through its native `--append-system-prompt-file`; Codex and OpenCode are given the path and read it themselves |
+| **Cross-client handoff** | Keep the original. Codex can receive the pack and title over local app-server stdio. Claude uses a file and `--name`. The pack body stays out of argv |
 
 <details>
 <summary>Compaction settings across clients</summary>
@@ -159,14 +159,11 @@ Since 0.3, teri treats context as a first-class thing: you can see it, compress 
 
 </details>
 
-What goes into a **handoff pack**:
+**What goes into a handoff pack**
 
-- The project directory, the Git state (branch, last commit, number of uncommitted changes) and the path of the original session file, so the new session can read details itself.
-- The first two prompts always stay in, because they state the goal. After that, the pack fills from the newest messages backwards up to about 100 KB and notes how many messages it left out.
-- Tool output is dropped. Each tool call becomes one line; for Codex calls wrapped in `exec_command`, only the command itself is kept.
-- API keys, tokens, private key blocks and JWTs are replaced with `[REDACTED:kind]`.
-
-Pack text never goes on the command line (so it never shows up in `ps`): Claude reads it through its native `--append-system-prompt-file`; Codex and OpenCode are given the file path and read it themselves.
+- Press `t` to preview the pack. Choose `1` for the native summary and subsequent conversation, `2` for structured state and recent turns or `3` for a model summary. The preview reports included and shortened segments.
+- L1 and L2 supplement the conversation with selected user corrections, constraints, error excerpts and short test or evaluation results. Pin important conclusions with `p` in the reader or edit the pack with `e`. Generated packs mask recognizable secrets.
+- The new session shares project files and keeps an independent history. teri carries the original title over when supported. Codex can fall back to reading a file. See the [handoff guide](docs/usage.en.md#compressing-and-handing-off).
 
 <p align="center">
   <img src="assets/teri-reader.png" alt="teri reader view" width="100%">
@@ -274,7 +271,7 @@ teri prune --max-size 2G --days 30  # target 2 GB and keep the last 30 days
 | `~/.local/share/teri/compact-prompt.md` | The shared compaction prompt. Written with defaults on first use; edit it freely |
 | `~/.local/share/teri/pins.json` | Pinned messages |
 | `~/.local/share/teri/marks.json` | Stars and notes |
-| `~/.local/share/teri/summaries/` | L3 summary cache, per session and size |
+| `~/.local/share/teri/summaries/` | L3 summary cache keyed by source client, session ID, size, modification time, summarizer client, compaction prompt and pins |
 | `~/.local/share/teri/events.jsonl` | Compaction hook log (time, session, trigger, context before, checkpoint path, errors) |
 | `~/teri-exports/<project>/` | Exports |
 

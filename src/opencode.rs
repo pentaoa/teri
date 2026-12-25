@@ -95,6 +95,7 @@ fn scan_inner() -> R<Vec<Session>> {
             id: id.clone(),
             cwd: dir,
             title,
+            named: true,
             first_ts: created,
             last_ts: updated,
             model,

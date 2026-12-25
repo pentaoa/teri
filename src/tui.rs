@@ -210,6 +210,7 @@ fn msg_lines(
             continue;
         }
         let (fg, label) = match (m.kind.as_str(), m.role.as_str()) {
+            _ if m.is_handoff() => (MAGENTA, "≡ 历史交接资料".to_string()),
             ("compaction", _) => (MAGENTA, "⟳ 压缩摘要".to_string()),
             ("tool_call", _) => (YELLOW, "⚙ 工具调用".to_string()),
             ("tool_result", _) => (MUTED, "↳ 工具输出".to_string()),
@@ -385,6 +386,7 @@ enum Modal {
 }
 
 struct PackView {
+    request: u64,
     key: String,
     title: String,
     from: Client,
@@ -394,8 +396,27 @@ struct PackView {
     loading: [bool; 3],
     /// pack files the user edited in $EDITOR, per level
     edited: [Option<PathBuf>; 3],
+    edit_error: [Option<String>; 3],
+    /// Wrapped text for the current level and viewport width.
+    wrapped: Option<(usize, usize, Vec<String>)>,
     scroll: usize,
     height: usize,
+}
+
+impl PackView {
+    fn finish_edit(&mut self, success: bool) {
+        let i = self.level;
+        let (Some(path), Some(Ok(pack))) = (&self.edited[i], &mut self.packs[i]) else {
+            return;
+        };
+        self.wrapped = None;
+        self.scroll = 0;
+        self.edit_error[i] = if success {
+            pack.apply_edit(path).err()
+        } else {
+            Some("编辑器没有正常退出，请按 e 重新编辑".into())
+        };
+    }
 }
 
 const POLICY_ROWS: usize = 13;
@@ -442,7 +463,7 @@ impl Viewer {
 }
 
 enum Bg {
-    Pack(String, Level, Result<Pack, String>),
+    Pack(u64, Level, Result<Pack, String>),
     Report(String, Result<Vec<String>, String>),
     Scanned(Vec<Session>, u64),
     Progress(String),
@@ -459,6 +480,8 @@ struct Toast {
     ok: bool,
     at: Instant,
 }
+
+type Launch = Box<dyn FnOnce() -> Command>;
 
 pub struct App {
     reg: Registry,
@@ -477,7 +500,8 @@ pub struct App {
     tx: Sender<Bg>,
     rx: Receiver<Bg>,
     preview: Preview,
-    pending: Option<(Command, String)>,
+    pending: Option<(Launch, String)>,
+    pack_request: u64,
     arch_bytes: u64,
     by_size: bool,
     quit: bool,
@@ -536,6 +560,7 @@ impl App {
             rx,
             preview: Preview::default(),
             pending: None,
+            pack_request: 0,
             arch_bytes: 0,
             by_size: false,
             quit: false,
@@ -681,19 +706,20 @@ impl App {
                     }
                 }
                 Bg::Progress(t) => self.busy = Some(t),
-                Bg::Pack(key, lv, r) => {
-                    if let Some(Modal::Pack(pv)) = self.modals.last_mut() {
-                        if pv.key == key {
-                            let i = LEVELS.iter().position(|l| *l == lv).unwrap_or(0);
-                            pv.loading[i] = false;
-                            pv.packs[i] = Some(r);
-                        }
+                Bg::Pack(request, lv, r) => {
+                    let Some(Modal::Pack(pv)) = self.modals.last_mut() else {
+                        continue;
+                    };
+                    if pv.request != request {
+                        continue;
                     }
-                    if !self
-                        .modals
-                        .iter()
-                        .any(|m| matches!(m, Modal::Pack(p) if p.loading.iter().any(|x| *x)))
-                    {
+                    let i = LEVELS.iter().position(|l| *l == lv).unwrap_or(0);
+                    pv.loading[i] = false;
+                    pv.packs[i] = Some(r);
+                    if pv.level == i {
+                        pv.wrapped = None;
+                    }
+                    if !pv.loading.iter().any(|x| *x) {
                         self.busy = None;
                     }
                 }
@@ -765,7 +791,7 @@ impl App {
                         (Err(e), _) => self.say(format!("合并失败：{e}"), false),
                         (Ok(path), Some(to)) => {
                             let from = to;
-                            let c = ops::handoff_cmd(from, to, &dir, &path);
+                            let c = ops::handoff_cmd(from, to, &dir, &path, "");
                             self.marked.clear();
                             self.run_cmd(c, format!("teri › 合并 {n} 个会话，在 {} 新会话里继续", to.label()));
                         }
@@ -1034,7 +1060,7 @@ impl App {
     }
 
     fn run_cmd(&mut self, cmd: Command, banner: String) {
-        self.pending = Some((cmd, banner));
+        self.pending = Some((Box::new(move || cmd), banner));
     }
 
     fn act(&mut self, a: Act) {
@@ -1552,7 +1578,10 @@ impl App {
     fn open_pack(&mut self, target: Option<Client>) {
         let Some(s) = self.cur_session().cloned() else { return };
         self.modals.clear();
+        self.pack_request += 1;
+        let request = self.pack_request;
         self.modals.push(Modal::Pack(Box::new(PackView {
+            request,
             key: s.key(),
             title: s.title(),
             from: s.client,
@@ -1561,31 +1590,30 @@ impl App {
             packs: [None, None, None],
             loading: [true, true, false],
             edited: [None, None, None],
+            edit_error: [None, None, None],
+            wrapped: None,
             scroll: 0,
             height: 20,
         })));
         let proj_dir = self.cur_project().map(|p| p.path.clone()).unwrap_or_else(|| ".".into());
         self.busy = Some("生成压缩包…".into());
         let tx = self.tx.clone();
-        let key = s.key();
-        let s2 = s.clone();
-        let pd = proj_dir.clone();
-        std::thread::spawn(move || match context::load(&s2) {
+        std::thread::spawn(move || match pack::load(&s) {
             Ok(d) => {
                 for lv in [Level::Brief, Level::State] {
-                    let r = pack::build_for(&s2, &pd, lv, &d, target);
-                    let _ = tx.send(Bg::Pack(key.clone(), lv, r));
+                    let r = pack::build_for(&s, &proj_dir, lv, &d, target);
+                    let _ = tx.send(Bg::Pack(request, lv, r));
+                }
+                if let Some(cached) = pack::cached_preview(&s, &proj_dir, &d) {
+                    let _ = tx.send(Bg::Pack(request, Level::Ai, cached));
                 }
             }
             Err(e) => {
                 for lv in [Level::Brief, Level::State] {
-                    let _ = tx.send(Bg::Pack(key.clone(), lv, Err(e.clone())));
+                    let _ = tx.send(Bg::Pack(request, lv, Err(e.clone())));
                 }
             }
         });
-        if pack::cached_ai(&s).is_some() {
-            self.compute_ai();
-        }
     }
 
     fn compute_ai(&mut self) {
@@ -1593,6 +1621,11 @@ impl App {
         let Some(Modal::Pack(pv)) = self.modals.last_mut() else {
             return;
         };
+        if pv.key != s.key() {
+            return self.say("请重新选择会话", false);
+        }
+        let request = pv.request;
+        pv.wrapped = None;
         pv.loading[2] = true;
         pv.packs[2] = None;
         let proj_dir = self.cur_project().map(|p| p.path.clone()).unwrap_or_else(|| ".".into());
@@ -1601,7 +1634,7 @@ impl App {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let r = pack::build(&s, &proj_dir, Level::Ai);
-            let _ = tx.send(Bg::Pack(s.key(), Level::Ai, r));
+            let _ = tx.send(Bg::Pack(request, Level::Ai, r));
         });
     }
 
@@ -1611,6 +1644,9 @@ impl App {
         let Some(Modal::Pack(pv)) = self.modals.last_mut() else {
             return;
         };
+        if pv.key != s.key() {
+            return self.say("请重新选择会话", false);
+        }
         let i = pv.level;
         let path = match (&pv.edited[i], &pv.packs[i]) {
             (Some(p), _) => p.clone(),
@@ -1655,8 +1691,28 @@ impl App {
             _ => return,
         };
         let edited = pv.edited[i].clone();
-        let Some(s) = self.cur_session().cloned() else { return };
+        if let Some(error) = &pv.edit_error[i] {
+            return self.say(error.clone(), false);
+        }
+        if let Some(file) = &edited {
+            if std::fs::read(file).as_deref().ok() != Some(p.text.as_bytes()) {
+                return self.say("编辑文件已变更，请按 e 重新核对", false);
+            }
+        }
+        let Some(s) = self.cur_session().filter(|s| s.key() == pv.key).cloned() else {
+            self.modals.clear();
+            return self.say("会话列表已更新，请重新选择会话", false);
+        };
         let proj_dir = self.cur_project().map(|p| p.path.clone()).unwrap_or_else(|| ".".into());
+        let mut title = ops::handoff_title(&s);
+        if edited.is_some()
+            && !p
+                .text
+                .lines()
+                .any(|l| l.starts_with("- 来源：") && l.ends_with(&format!("（{title}）")))
+        {
+            title.clear();
+        }
         self.modals.clear();
         let path = match edited {
             Some(x) => x,
@@ -1667,7 +1723,6 @@ impl App {
         };
         match target {
             Some(to) => {
-                let c = ops::handoff_cmd(s.client, to, &proj_dir, &path);
                 let banner = format!(
                     "teri › 把 {} 会话 {} 压缩为 {}（{} token），在 {} 新会话里继续",
                     s.client.label(),
@@ -1676,7 +1731,11 @@ impl App {
                     human_tokens(p.tokens),
                     to.label()
                 );
-                self.run_cmd(c, banner);
+                // Prepare the native thread after restoring the terminal.
+                self.pending = Some((
+                    Box::new(move || ops::handoff_cmd(from, to, &proj_dir, &path, &title)),
+                    banner,
+                ));
             }
             None => self.info_with_open(
                 "压缩包已生成",
@@ -2047,6 +2106,7 @@ impl App {
                     KeyCode::Home => pv.scroll = 0,
                     KeyCode::Esc | KeyCode::Char('q') => {
                         self.modals.pop();
+                        self.busy = None;
                     }
                     KeyCode::Enter => self.pack_enter(),
                     KeyCode::Char('e') => self.pack_edit(),
@@ -3005,7 +3065,7 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
     f.render_widget(b, r);
     let [tabs, stats, sep, body] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(2),
+        Constraint::Length(3),
         Constraint::Length(1),
         Constraint::Min(3),
     ])
@@ -3036,33 +3096,16 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
         Style::new().fg(MUTED),
     )];
     if let Some(Ok(p)) = &pv.packs[pv.level] {
-        let ratio = if p.source_tokens > 0 {
-            format!(
-                "（约为原来的 {:.1}%）",
-                p.tokens as f64 * 100.0 / p.source_tokens as f64
-            )
-        } else {
-            String::new()
-        };
         let mut l = vec![Span::styled(
             format!(
-                "原上下文约 {} → 约 {} token{ratio}",
+                "当前上下文约 {} → 交接包约 {} token",
                 human_tokens(p.source_tokens),
                 human_tokens(p.tokens)
             ),
             Style::new().fg(GREEN),
         )];
-        if p.native_summary {
+        if p.native_summary && pv.edited[pv.level].is_none() {
             l.push(Span::styled("  用了原生压缩摘要", Style::new().fg(MAGENTA)));
-        }
-        if let Some(t) = pv.edited[pv.level]
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-        {
-            l.push(Span::styled(
-                format!("  已手动修改（约 {} token）", human_tokens(est_tokens(&t))),
-                Style::new().fg(YELLOW),
-            ));
         }
         if p.redactions > 0 {
             l.push(Span::styled(
@@ -3071,6 +3114,12 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
             ));
         }
         st.push(Line::from(l));
+        let info = if pv.edited[pv.level].is_some() {
+            "已编辑，请核对下方内容".to_string()
+        } else {
+            p.coverage()
+        };
+        st.push(Line::styled(info, Style::new().fg(MUTED)));
     }
     f.render_widget(Paragraph::new(st), stats);
     f.render_widget(
@@ -3079,42 +3128,49 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
     );
     pv.height = body.height as usize;
     let w = body.width as usize;
-    let text: Vec<String> = if pv.loading[pv.level] {
-        vec![String::new(), "生成中…".into()]
-    } else {
-        let edited = pv.edited[pv.level]
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok());
-        match &pv.packs[pv.level] {
-            Some(Ok(_)) if edited.is_some() => wrap(edited.as_deref().unwrap_or(""), w.saturating_sub(1)),
-            Some(Ok(p)) => wrap(&p.text, w.saturating_sub(1)),
-            Some(Err(e)) => {
-                let mut v = vec![String::new(), format!("生成失败：{e}")];
-                if lv == Level::Ai {
-                    v.push(String::new());
-                    v.push("按 ⏎ 重试".into());
+    let i = pv.level;
+    if !matches!(&pv.wrapped, Some((level, width, _)) if *level == i && *width == w) {
+        let lines = if let Some(e) = &pv.edit_error[i] {
+            vec![
+                String::new(),
+                format!("编辑失败：{e}"),
+                "请按 e 重新编辑，或按 Esc 退出".into(),
+            ]
+        } else if pv.loading[i] {
+            vec![String::new(), "生成中…".into()]
+        } else {
+            match &pv.packs[i] {
+                Some(Ok(p)) => wrap(&p.text, w.saturating_sub(1)),
+                Some(Err(e)) => {
+                    let mut v = vec![String::new(), format!("生成失败：{e}")];
+                    if lv == Level::Ai {
+                        v.push(String::new());
+                        v.push("按 ⏎ 重试".into());
+                    }
+                    v
                 }
-                v
+                None => {
+                    let who = pack::summarizer(pv.from)
+                        .map(|c| c.label())
+                        .unwrap_or("（未找到 claude / codex）");
+                    vec![
+                        String::new(),
+                        format!("按 ⏎ 用 {who} 在后台写一份交接摘要。"),
+                        String::new(),
+                        "会调用你自己的命令行工具（无工具、不保存会话），消耗少量额度；".into(),
+                        "结果按会话缓存，会话没有新内容时不会重复生成。".into(),
+                        format!("提示词：{}", tilde(&pack::prompt_path().display().to_string())),
+                    ]
+                }
             }
-            None => {
-                let who = pack::summarizer(pv.from)
-                    .map(|c| c.label())
-                    .unwrap_or("（未找到 claude / codex）");
-                vec![
-                    String::new(),
-                    format!("按 ⏎ 用 {who} 在后台写一份交接摘要。"),
-                    String::new(),
-                    "会调用你自己的命令行工具（无工具、不保存会话），消耗少量额度；".into(),
-                    "结果按会话缓存，会话没有新内容时不会重复生成。".into(),
-                    format!("提示词：{}", tilde(&pack::prompt_path().display().to_string())),
-                ]
-            }
-        }
-    };
+        };
+        pv.wrapped = Some((i, w, lines));
+    }
+    let text = &pv.wrapped.as_ref().unwrap().2;
     let max = text.len().saturating_sub(pv.height);
     pv.scroll = pv.scroll.min(max);
     let out: Vec<Line> = text
-        .into_iter()
+        .iter()
         .skip(pv.scroll)
         .take(pv.height)
         .map(|l| {
@@ -3125,7 +3181,7 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
             } else {
                 Style::new().fg(TEXT)
             };
-            Line::styled(l, st)
+            Line::styled(l.as_str(), st)
         })
         .collect();
     f.render_widget(Paragraph::new(out), body);
@@ -3557,16 +3613,20 @@ fn event_loop(term: &mut DefaultTerminal, app: &mut App) -> R<()> {
         if app.quit {
             return Ok(());
         }
-        if let Some((mut cmd, banner)) = app.pending.take() {
+        if let Some((launch, banner)) = app.pending.take() {
             let _ = execute!(std::io::stdout(), ratatui::crossterm::event::DisableMouseCapture);
             ratatui::restore();
             if !banner.is_empty() {
                 println!("\x1b[1;38;2;137;180;250m{banner}\x1b[0m\n");
             }
+            let mut cmd = launch();
             let st = cmd.status();
             *term = ratatui::try_init().ctx("初始化终端")?;
             let _ = execute!(std::io::stdout(), ratatui::crossterm::event::EnableMouseCapture);
             term.clear().ctx("clear")?;
+            if let Some(Modal::Pack(pv)) = app.modals.last_mut() {
+                pv.finish_edit(st.as_ref().is_ok_and(|status| status.success()));
+            }
             match st {
                 Ok(s) if s.success() => {}
                 Ok(s) => app.say(format!("命令退出码 {}", s.code().unwrap_or(-1)), false),
@@ -3634,6 +3694,23 @@ mod storage_tests {
         ];
         app.rebuild();
         app
+    }
+
+    #[test]
+    fn earlier_pack_cannot_replace_a_new_preview_of_the_same_session() {
+        let mut app = app();
+        app.open_pack(None);
+        let old = app.pack_request;
+        app.open_pack(Some(Client::Codex));
+        app.tx
+            .send(Bg::Pack(old, Level::Brief, Err("STALE".to_string())))
+            .unwrap();
+        app.poll_bg();
+        let Some(Modal::Pack(pv)) = app.modals.last() else {
+            panic!("missing preview")
+        };
+        assert_ne!(old, pv.request);
+        assert!(!matches!(&pv.packs[0], Some(Err(e)) if e == "STALE"));
     }
 
     #[test]

@@ -464,61 +464,81 @@ pub fn urldec(s: &str) -> String {
 /// Replace secrets in a (JSON-escaped) line. Replacements contain no quotes or
 /// backslashes, so a valid JSON line stays valid.
 pub fn redact(s: &str) -> (String, usize) {
-    static PATS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
-    static ASSIGN: OnceLock<Regex> = OnceLock::new();
-    // Token-like secrets must stand alone: a boundary before and after and a bounded
-    // length, so substrings of opaque blobs (e.g. Codex encrypted reasoning, base64url)
-    // are never touched — rewriting those would break native resume.
-    let pats = PATS.get_or_init(|| {
-        // In JSON-escaped text a secret often follows an escape such as \n or \t.
-        let tok = |p: &str| format!(r"(^|[^A-Za-z0-9_\-]|\\[nrtbf])({p})([^A-Za-z0-9_\-]|$)");
-        [
-            (
-                "private_key",
-                r"()(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)()".to_string(),
-            ),
-            ("anthropic_key", tok(r"sk-ant-[A-Za-z0-9_\-]{20,200}")),
-            (
-                "openai_key",
-                tok(r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,200}"),
-            ),
-            (
-                "github_token",
-                tok(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,100}|github_pat_[A-Za-z0-9_]{30,200}"),
-            ),
-            ("aws_key", tok(r"AKIA[0-9A-Z]{16}")),
-            ("slack_token", tok(r"xox[abprs]-[A-Za-z0-9\-]{10,200}")),
-            ("tailscale_key", tok(r"tskey-[A-Za-z0-9\-]{16,200}")),
-            ("bearer", r"(?i)()(bearer\s+[A-Za-z0-9._~+/\-]{24,500}=*)()".to_string()),
-            (
-                "jwt",
-                tok(r"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
-            ),
-        ]
-        .into_iter()
-        .map(|(n, p)| (Regex::new(&p).expect("redaction pattern"), n))
-        .collect()
+    let (out, count) = redact_matches(s);
+    (out.unwrap_or_else(|| s.to_string()), count)
+}
+
+pub fn redact_in_place(text: &mut String) {
+    if let (Some(masked), _) = redact_matches(text) {
+        *text = masked;
+    }
+}
+
+// Compile only the full patterns whose prefixes actually occur. The prefix
+// is also part of the full regex, so the two checks cannot drift apart.
+struct SecretPattern {
+    name: &'static str,
+    source: String,
+    compiled: OnceLock<Regex>,
+}
+
+fn redact_matches(s: &str) -> (Option<String>, usize) {
+    static PATS: OnceLock<(regex::RegexSet, Vec<SecretPattern>)> = OnceLock::new();
+    let (prefixes, patterns) = PATS.get_or_init(|| {
+        let rules = [
+            ("private_key", r"-----BEGIN ", r"[A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+            ("anthropic_key", r"sk-ant-", r"[A-Za-z0-9_\-]{20,200}"),
+            ("openai_key", r"sk-", r"(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,200}"),
+            ("github_token", r"(?:ghp|gho|ghu|ghs|ghr)_", r"[A-Za-z0-9]{30,100}"),
+            ("github_token", r"github_pat_", r"[A-Za-z0-9_]{30,200}"),
+            ("aws_key", r"AKIA", r"[0-9A-Z]{16}"),
+            ("slack_token", r"xox[abprs]-", r"[A-Za-z0-9\-]{10,200}"),
+            ("tailscale_key", r"tskey-", r"[A-Za-z0-9\-]{16,200}"),
+            ("bearer", r"(?i:bearer)", r"\s+[A-Za-z0-9._~+/\-]{24,500}=*"),
+            ("jwt", r"eyJ", r"[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
+            ("assignment", r"(?i:(?:api[_-]?key|secret[_-]?key|client[_-]?secret|password|passwd|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key))", r#"(?:\\?")?\s*[:=]\s*(?:\\?")?([A-Za-z0-9_\-./+=]{12,})"#),
+        ];
+        let set = regex::RegexSet::new(rules.iter().map(|(_, p, _)| p)).expect("credential prefixes");
+        let patterns = rules.into_iter().map(|(name, start, rest)| {
+            // Capture 1 is the secret only. Keep token boundaries to avoid
+            // rewriting arbitrary encrypted blobs from a native transcript.
+            let source = match name {
+                "assignment" => format!("(?i){start}{rest}"),
+                "bearer" => format!("(?i)({start}{rest})"),
+                "private_key" => format!("({start}{rest})"),
+                _ => format!(r"(?:^|[^A-Za-z0-9_\-]|\\[nrtbf])({start}{rest})(?:[^A-Za-z0-9_\-]|$)"),
+            };
+            SecretPattern { name, source, compiled: OnceLock::new() }
+        }).collect();
+        (set, patterns)
     });
-    let assign = ASSIGN.get_or_init(|| {
-        Regex::new(r#"(?i)((?:api[_-]?key|secret[_-]?key|client[_-]?secret|password|passwd|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)(?:\\?")?\s*[:=]\s*(?:\\?")?)([A-Za-z0-9_\-./+=]{12,})"#)
-            .expect("assignment pattern")
-    });
+
     let mut out: Option<String> = None;
-    let mut count = 0usize;
-    for (re, name) in pats {
+    let mut count = 0;
+    for i in prefixes.matches(s) {
+        let pattern = &patterns[i];
+        let re = pattern
+            .compiled
+            .get_or_init(|| Regex::new(&pattern.source).expect("redaction pattern"));
         let cur = out.as_deref().unwrap_or(s);
-        if re.is_match(cur) {
-            count += re.find_iter(cur).count();
-            let rep = format!("${{1}}[REDACTED:{name}]${{3}}");
-            out = Some(re.replace_all(cur, rep.as_str()).into_owned());
+        let mut masked = String::new();
+        let mut pos = 0;
+        // Leave the trailing delimiter available to the next match.
+        while let Some(caps) = re.captures_at(cur, pos) {
+            let secret = caps.get(1).unwrap();
+            masked.push_str(&cur[pos..secret.start()]);
+            masked.push_str("[REDACTED:");
+            masked.push_str(pattern.name);
+            masked.push(']');
+            pos = secret.end();
+            count += 1;
+        }
+        if pos != 0 {
+            masked.push_str(&cur[pos..]);
+            out = Some(masked);
         }
     }
-    let cur = out.as_deref().unwrap_or(s);
-    if assign.is_match(cur) {
-        count += assign.find_iter(cur).count();
-        out = Some(assign.replace_all(cur, "${1}[REDACTED:assignment]").into_owned());
-    }
-    (out.unwrap_or_else(|| s.to_string()), count)
+    (out, count)
 }
 
 /// Files that must never enter an archive or checkpoint.
@@ -605,6 +625,29 @@ mod tests {
         assert!(!r.contains("ABCDEFGHIJKLMNOP1234"));
         let v: serde_json::Value = serde_json::from_str(&r).unwrap();
         assert!(v["b"].as_str().unwrap().contains("REDACTED:private_key"));
+    }
+    #[test]
+    fn redaction_handles_shared_delimiters_and_all_prefixes() {
+        let key = format!("sk-{}", "a".repeat(32));
+        let (out, count) = redact(&format!("{key},{key} {key}"));
+        assert_eq!(count, 3);
+        assert_eq!(out, "[REDACTED:openai_key],[REDACTED:openai_key] [REDACTED:openai_key]");
+        for (sample, label) in [
+            ("sk-ant-", "anthropic_key"),
+            ("sk-proj-", "openai_key"),
+            ("ghr_", "github_token"),
+            ("github_pat_", "github_token"),
+            ("xoxb-", "slack_token"),
+            ("tskey-", "tailscale_key"),
+            ("BeArEr ", "bearer"),
+            ("eyJ0123456789.0123456789.", "jwt"),
+            ("Auth_Token=", "assignment"),
+        ] {
+            let (out, n) = redact(&format!("前{sample}{}后", "a".repeat(32)));
+            assert_eq!(n, 1, "{sample}");
+            assert!(out.contains(&format!("[REDACTED:{label}]")), "{sample}");
+        }
+        assert_eq!(redact("AKIA0123456789ABCDEF").0, "[REDACTED:aws_key]");
     }
     #[test]
     fn opaque_blobs_untouched() {

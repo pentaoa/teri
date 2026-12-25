@@ -1,3 +1,4 @@
+mod codex_handoff;
 mod context;
 mod hook;
 mod marks;
@@ -638,6 +639,7 @@ fn pack_cmd(args: &Args) -> R<()> {
             String::new()
         }
     );
+    eprintln!("{}", p.coverage());
     println!("{}", path.display());
     Ok(())
 }

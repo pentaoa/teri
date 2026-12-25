@@ -46,7 +46,7 @@ pub fn toggle(key: &str, role: &str, ts: Option<i64>, text: &str) -> R<bool> {
             fp,
             role: role.into(),
             ts,
-            text: trunc(text.trim(), 8_000),
+            text: trunc(&redact(text.trim()).0, 8_000),
             at: now_ms(),
         });
         true

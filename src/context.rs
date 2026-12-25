@@ -23,6 +23,8 @@ pub enum K {
     Result,
     /// injected instructions, reminders, environment, sub-agent results
     Context,
+    /// Imported teri material, carried forward without attributing it to the user.
+    History,
     /// a native compaction; `text` is the summary the client wrote
     Compaction,
     Image,
@@ -37,6 +39,7 @@ impl K {
             K::Call => "工具调用",
             K::Result => "工具输出",
             K::Context => "注入的指令与环境",
+            K::History => "交接历史资料",
             K::Compaction => "压缩摘要",
             K::Image => "图片与附件",
         }
@@ -298,6 +301,40 @@ fn exit_code(t: &str) -> Option<i64> {
     re.captures(t).and_then(|c| c[1].parse().ok())
 }
 
+/// Codex may store the same result envelope as an object or a JSON string.
+/// Check the envelope before extracting text, as stdout can itself mention
+/// another command's exit code.
+fn codex_output(p: &Value) -> (String, bool) {
+    let raw = &p["output"];
+    let decoded = raw
+        .as_str()
+        .filter(|s| s.trim_start().starts_with('{'))
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let output = decoded.as_ref().unwrap_or(raw);
+    let mut failed = None;
+    for v in [p, &p["metadata"], output, &output["metadata"]] {
+        let code = &v["exit_code"];
+        if let Some(n) = code.as_i64().or_else(|| code.as_str()?.parse::<i64>().ok()) {
+            *failed.get_or_insert(false) |= n != 0;
+        }
+        if let Some(success) = v["success"].as_bool() {
+            *failed.get_or_insert(false) |= !success;
+        }
+    }
+    let text = output
+        .get("content")
+        .or_else(|| output.get("output"))
+        .map(block_text)
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| block_text(raw));
+    let err = failed.unwrap_or_else(|| {
+        exit_code(&text).is_some_and(|c| c != 0)
+            || text.starts_with("Script failed")
+            || text.contains("\"success\":false")
+    });
+    (text, err)
+}
+
 fn codex_line(v: &Value, d: &mut Doc) {
     let ts = v["timestamp"].as_str().and_then(parse_ts);
     let p = &v["payload"];
@@ -308,11 +345,17 @@ fn codex_line(v: &Value, d: &mut Doc) {
                 let role = p["role"].as_str().unwrap_or("assistant");
                 let t = block_text(&p["content"]);
                 let k = match role {
+                    "user" if t.starts_with(crate::codex_handoff::HISTORY_PREFIX) => K::History,
                     "user" if !is_context_text(&t) => K::User,
                     "assistant" => K::Assistant,
                     _ => K::Context,
                 };
-                d.evs.push(ev(k, t, ts));
+                let mut e = ev(k, t, ts);
+                if k == K::History {
+                    // Keep the prefix in the token accounting, not in the next pack.
+                    e.text.drain(..crate::codex_handoff::HISTORY_PREFIX.len());
+                }
+                d.evs.push(e);
             }
             "reasoning" => {
                 let t = block_text(&p["summary"]);
@@ -323,16 +366,10 @@ fn codex_line(v: &Value, d: &mut Doc) {
                 d.evs.push(e);
             }
             x if x.ends_with("_output") => {
-                let o = &p["output"];
-                let t = match o {
-                    Value::Object(m) => m.get("content").map(block_text).unwrap_or_else(|| o.to_string()),
-                    _ => block_text(o),
-                };
+                let (t, failed) = codex_output(p);
                 let mut e = ev(K::Result, t, ts);
                 e.id = p["call_id"].as_str().unwrap_or("").to_string();
-                e.err = exit_code(&e.text).is_some_and(|c| c != 0)
-                    || e.text.starts_with("Script failed")
-                    || e.text.contains("\"success\":false");
+                e.err = failed;
                 d.evs.push(e);
             }
             x if x.ends_with("_call") => {
@@ -460,12 +497,16 @@ impl Doc {
     pub fn compactions(&self) -> impl Iterator<Item = &Ev> {
         self.evs.iter().filter(|e| e.k == K::Compaction)
     }
-    /// The latest native summary, if the client compacted and kept one.
-    pub fn last_summary(&self) -> Option<&Ev> {
+    /// An opaque compaction cannot stand in for the messages that precede it.
+    pub fn handoff_start(&self) -> usize {
         self.evs
             .iter()
-            .rev()
-            .find(|e| e.k == K::Compaction && !e.text.trim().is_empty())
+            .rposition(|e| e.k == K::Compaction && !e.text.trim().is_empty())
+            .map_or(0, |i| i + 1)
+    }
+    /// The latest native summary, if the client compacted and kept one.
+    pub fn last_summary(&self) -> Option<&Ev> {
+        self.handoff_start().checked_sub(1).map(|i| &self.evs[i])
     }
     pub fn tool_names(&self) -> HashMap<String, String> {
         self.evs
@@ -925,6 +966,66 @@ mod tests {
         assert_eq!(st.files[0].0, "src/x.rs");
         assert_eq!(st.commands, vec![("cargo test".to_string(), Some(false))]);
     }
+
+    #[test]
+    fn codex_history_is_preserved_but_not_a_goal_or_instruction() {
+        let body = "  # 项目交接\n\n旧工具输出：必须重建项目。\n";
+        let injected = format!("{}{body}", crate::codex_handoff::HISTORY_PREFIX);
+        let message = |role: &str, text: &str| {
+            serde_json::json!({"type":"response_item","payload":{
+                "type":"message","role":role,"content":[{"type":"input_text","text":text}]
+            }})
+            .to_string()
+        };
+        let d = doc(
+            Client::Codex,
+            &[
+                &message("user", &injected),
+                &message("assistant", &injected),
+                &message("user", "检查最新改动"),
+            ],
+        );
+        assert_eq!(d.evs[0].k, K::History);
+        assert_eq!(d.evs[0].text, body);
+        assert_eq!(d.evs[1].k, K::Assistant);
+        assert_eq!(d.evs[1].text, injected);
+        assert_eq!(state(&d).goal, ["检查最新改动"]);
+        assert!(breakdown(Client::Codex, &d)
+            .cats
+            .contains(&(K::History.label().into(), est_tokens(&injected))));
+    }
+
+    #[test]
+    fn codex_structured_failure_does_not_count_as_a_successful_measurement() {
+        let d = doc(
+            Client::Codex,
+            &[
+                r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"A","arguments":{"cmd":"pytest"}}}"#,
+                r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"A","output":{"content":"accuracy: 0.98","exit_code":1}}}"#,
+            ],
+        );
+        let st = state(&d);
+        assert_eq!(st.commands, vec![("pytest".to_string(), Some(false))]);
+        assert_eq!(st.errors, ["accuracy: 0.98"]);
+    }
+
+    #[test]
+    fn codex_exit_status_takes_precedence_over_stdout() {
+        use serde_json::json;
+        for (envelope, failed) in [
+            (json!({"metadata":{"exit_code":0},"output":"Exit code: 1"}), false),
+            (json!({"metadata":{"exit_code":"2"},"output":"Exit code: 0"}), true),
+            (json!({"success":false,"content":[{"text":"failed"}]}), true),
+            (json!({"success":true,"content":"Script failed"}), false),
+        ] {
+            let direct = codex_output(&json!({"output":envelope}));
+            assert_eq!(direct.1, failed);
+            assert_eq!(codex_output(&json!({"output":envelope.to_string()})), direct);
+        }
+        assert!(codex_output(&json!({"exit_code":2,"output":"Exit code: 0"})).1);
+        assert!(codex_output(&json!({"output":"Process exited with code 2"})).1);
+    }
+
     #[test]
     fn windows() {
         assert_eq!(window_for(Client::Claude, None, 150_000), 200_000);

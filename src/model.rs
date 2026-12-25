@@ -170,6 +170,9 @@ pub struct Meta {
     pub id: String,
     pub cwd: String,
     pub title: String,
+    /// A native title can be passed to --name. Never expose a first-message fallback in argv.
+    #[serde(default)]
+    pub named: bool,
     pub first_ts: i64,
     pub last_ts: i64,
     pub msgs: u32,
@@ -390,7 +393,7 @@ struct Cache {
     v: u32,
     files: HashMap<String, CacheEnt>,
 }
-const CACHE_V: u32 = 5;
+const CACHE_V: u32 = 6;
 
 fn cache_path() -> PathBuf {
     data_dir().join("index-cache.json")
@@ -508,7 +511,8 @@ pub fn scan() -> Vec<Session> {
         }
     }
     if !todo.is_empty() {
-        let titles = codex_titles();
+        // Cache rollout metadata only. Thread names can change independently.
+        let titles = HashMap::new();
         let n = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
@@ -552,14 +556,6 @@ pub fn scan() -> Vec<Session> {
         }
     }
     let mut sessions: Vec<Session> = out.into_iter().flatten().collect();
-    // Codex keeps thread names in session_index.jsonl, which changes without touching the
-    // rollout file, so apply the latest names on every scan
-    let names = codex_titles();
-    for s in sessions.iter_mut().filter(|s| s.client == Client::Codex) {
-        if let Some(n) = names.get(&s.meta.id).filter(|n| !n.trim().is_empty()) {
-            s.meta.title = n.clone();
-        }
-    }
     // refresh the cache with exactly what exists now
     let mut nc = Cache {
         v: CACHE_V,
@@ -610,6 +606,13 @@ pub fn scan() -> Vec<Session> {
                 arch: Arch::Only,
                 arch_size: a.gz_size,
             });
+        }
+    }
+    let names = codex_titles();
+    for s in sessions.iter_mut().filter(|s| s.client == Client::Codex) {
+        if let Some(n) = names.get(&s.meta.id).filter(|n| !n.trim().is_empty()) {
+            s.meta.title = n.clone();
+            s.meta.named = true;
         }
     }
     sessions.sort_by_key(|a| std::cmp::Reverse(a.meta.last_ts));
@@ -738,6 +741,7 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
     }
     let mut first_user = String::new();
     let mut ai_title = String::new();
+    let mut summary = String::new();
     let mut custom_title = String::new();
     let mut days: HashMap<i64, u32> = HashMap::new();
     // Claude writes one line per content block with the same message id and usage
@@ -837,8 +841,8 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                         } else if let Some(x) = v["aiTitle"].as_str() {
                             ai_title = x.into();
                         } else if let Some(x) = v["summary"].as_str() {
-                            if ai_title.is_empty() {
-                                ai_title = x.into();
+                            if summary.is_empty() {
+                                summary = x.into();
                             }
                         }
                     }
@@ -980,15 +984,19 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
             stem
         };
     }
-    m.title = if !custom_title.is_empty() {
-        custom_title
-    } else if let Some(t) = titles.get(&m.id) {
-        t.clone()
-    } else if !ai_title.is_empty() {
-        ai_title
-    } else {
-        one_line(&first_user, 120)
+    let native = match c {
+        Client::Claude => [custom_title, ai_title].into_iter().find(|t| !t.trim().is_empty()),
+        Client::Codex => titles.get(&m.id).filter(|t| !t.trim().is_empty()).cloned(),
+        Client::OpenCode => None,
     };
+    m.named = native.is_some();
+    m.title = native.unwrap_or_else(|| {
+        if summary.is_empty() {
+            one_line(&first_user, 120)
+        } else {
+            summary
+        }
+    });
     let mut d: Vec<(i64, u32)> = days.into_iter().collect();
     d.sort();
     m.days = d;
@@ -1180,8 +1188,10 @@ fn write_archive(s: &Session) -> R<()> {
         // re-derive stats for the exact bytes archived
         if let Ok(m) = read_meta_from(s.client, src, &data[..], &HashMap::new()) {
             let title = meta.title.clone();
+            let named = meta.named;
             meta = m;
             meta.title = title;
+            meta.named = named;
         }
     }
     let a = ArchMeta {
@@ -1271,6 +1281,19 @@ pub fn read_all(s: &Session) -> R<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn standalone_summary_and_other_client_titles_are_not_native_names() {
+        let path = Path::new("same-id.jsonl");
+        let names = HashMap::from([("same-id".to_string(), "Codex title".to_string())]);
+        let row = br#"{"type":"summary","summary":"private transcript"}"#;
+        let meta = read_meta_from(Client::Claude, path, &row[..], &names).unwrap();
+        assert_eq!(meta.title, "private transcript");
+        assert!(!meta.named);
+        let meta = read_meta_from(Client::Codex, path, &b""[..], &names).unwrap();
+        assert_eq!(meta.title, "Codex title");
+        assert!(meta.named);
+    }
+
     #[test]
     fn archive_appends_only_the_new_tail() {
         let home = std::env::temp_dir().join(format!("teri-arch-{}", std::process::id()));

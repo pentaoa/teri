@@ -105,7 +105,7 @@ fn pre_compact(c: Client, v: &Value) -> R<()> {
     } else {
         s.meta.cwd.clone()
     };
-    let d = context::load(&s)?;
+    let d = pack::load(&s)?;
     let p = pack::build_from(&s, &project, pack::Level::State, &d)?;
     let path = pack::write(&s, &p)?;
     log(json!({

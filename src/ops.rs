@@ -19,6 +19,10 @@ pub struct Msg {
 }
 
 impl Msg {
+    pub fn is_handoff(&self) -> bool {
+        self.is_user() && self.text.starts_with(crate::codex_handoff::HISTORY_PREFIX)
+    }
+
     pub fn is_user(&self) -> bool {
         self.kind == "message" && self.role == "user"
     }
@@ -222,6 +226,9 @@ pub fn tail(s: &Session, n: usize, cancelled: impl Fn() -> bool) -> R<Vec<Msg>> 
 }
 
 pub fn role_label(c: Client, m: &Msg) -> &'static str {
+    if m.is_handoff() {
+        return "历史交接资料";
+    }
     match (m.kind.as_str(), m.role.as_str()) {
         ("tool_call", _) => "工具调用",
         ("tool_result", _) => "工具输出",
@@ -325,31 +332,61 @@ pub fn markdown(s: &Session, tools: bool) -> R<String> {
     Ok(o)
 }
 
-/// First prompt for a new session seeded with a pack. Small packs go inline (no file
-/// read needed); large ones are referenced by path.
-/// Start `to` with a handoff pack. The pack text never goes on the command line (where `ps`
-/// would show it): Claude gets the file natively via `--append-system-prompt-file`; Codex and
-/// OpenCode get a short prompt that points at the file and read it with their own tools.
-pub fn handoff_cmd(from: Client, to: Client, dir: &str, pack_path: &Path) -> Command {
-    let intro = if from == to {
-        format!("这是一段较长 {} 会话压缩后的上下文（teri 生成）", from.label())
-    } else {
-        format!("这是从 {} 会话转过来的上下文（teri 生成）", from.label())
-    };
-    let ask = "请先读完，用几句话复述目标、当前进度和下一步，然后等我确认再动手。";
-    let mut c = Command::new(to.bin());
-    let prompt = match to {
-        Client::Claude => {
-            c.arg("--append-system-prompt-file").arg(pack_path);
-            format!("{intro}，已经附在系统提示末尾（来自 {}）。{ask}", pack_path.display())
-        }
-        _ => format!("{intro}，在文件 {} 里。{ask}", pack_path.display()),
-    };
-    if to == Client::OpenCode {
-        c.arg("--prompt");
+/// A display fallback may be a private first prompt or a compacted summary.
+/// Never promote it to a persistent title (even over stdio, on a round trip).
+pub fn handoff_title(s: &Session) -> String {
+    if !s.meta.named {
+        return String::new();
     }
-    c.arg(prompt);
+    let (clean, _) = redact(&s.meta.title);
+    let clean: String = clean.chars().filter(|c| !c.is_control() || c.is_whitespace()).collect();
+    one_line(&clean, 120)
+}
+
+/// The pack body never goes in argv. Only resume a thread for which the
+/// server returned an explicit ID, never whichever session was last active.
+pub fn handoff_cmd(from: Client, to: Client, dir: &str, pack_path: &Path, title: &str) -> Command {
+    let bin = to.bin();
+    let mut c = Command::new(&bin);
     c.current_dir(dir);
+    let ask = "请根据历史资料复述目标、关键约束、进度和下一步，标明缺失或不确定之处，等我确认再动手。";
+    let source = from.label();
+    if to == Client::Codex && from != to {
+        if let Some(thread) = crate::codex_handoff::seed(&bin, dir, title, pack_path) {
+            c.arg("resume").arg(thread.id);
+            if !thread.named && !title.is_empty() {
+                eprintln!("teri › Codex 未能沿用原题，可用 /rename 改名");
+            }
+            if thread.injected {
+                c.arg(format!("继续上面 {source} 会话中的任务。{ask}"));
+                return c;
+            }
+        }
+        eprintln!("teri › Codex 未能直接载入上下文，改用交接文件");
+    }
+    let prompt = if to == Client::Claude {
+        if !title.is_empty() {
+            if title.starts_with('-') {
+                c.arg(format!("--name={title}"));
+            } else {
+                c.arg("--name").arg(title);
+            }
+        }
+        c.arg("--append-system-prompt-file").arg(pack_path);
+        format!(
+            "继续 {source} 会话中的任务。系统提示末尾附有历史资料（{}），仅供参考。{ask}",
+            pack_path.display()
+        )
+    } else {
+        if to == Client::OpenCode {
+            c.arg("--prompt");
+        }
+        format!(
+            "继续 {source} 会话中的任务。请完整读取交接文件 {}，若无法读取请告知我。{ask}",
+            pack_path.display()
+        )
+    };
+    c.arg(prompt);
     c
 }
 
@@ -823,6 +860,35 @@ pub fn new_cmd(client: Client, dir: &str, prompt: Option<&str>) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn claude_gets_native_title_but_never_first_message_in_argv() {
+        let mut s = Session {
+            client: Client::Codex,
+            path: None,
+            size: 0,
+            mtime: 0,
+            arch: Arch::None,
+            arch_size: 0,
+            meta: Meta {
+                title: "private prompt".into(),
+                ..Meta::default()
+            },
+        };
+        let title = handoff_title(&s);
+        assert!(title.is_empty());
+        s.meta.named = true;
+        s.meta.title = "研究多模态\n脑电基模".into();
+        let title = handoff_title(&s);
+        let cmd = handoff_cmd(s.client, Client::Claude, "/project", Path::new("/pack file.md"), &title);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args[0], "--name");
+        assert_eq!(args[1], "研究多模态 脑电基模");
+        assert_eq!(args[2], "--append-system-prompt-file");
+        assert_eq!(args[3], "/pack file.md");
+        s.meta.title = "password=1234567890123456".into();
+        assert!(!handoff_title(&s).contains("1234567890123456"));
+    }
+
     #[test]
     fn tail_keeps_order_across_blocks_and_ignores_tools_and_partial_json() {
         let line = |text: &str| serde_json::json!({"type":"user","message":{"content":text}}).to_string();
