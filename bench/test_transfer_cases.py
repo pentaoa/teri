@@ -3,6 +3,7 @@
 Run with TERI_BIN="$HOME/.local/bin/teri" python3 -B bench/test_transfer_cases.py
 """
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -22,54 +23,10 @@ class TransferCases(unittest.TestCase):
         with patch.object(handoff, "TITLE", title):
             for source in ("claude", "codex"):
                 outputs = handoff.packs(source, title, events, {"test": binary}, False)
-                for _, level, body, _ in outputs:
-                    with self.subTest(source=source, level=level):
+                for _, body, _ in outputs:
+                    with self.subTest(source=source):
                         self.assertEqual([v for v in required if v not in body], [], "missing facts")
                         self.assertEqual([v for v in excluded if v in body], [], "unexpected disclosure")
-
-    def test_summary_cache_is_scoped_to_current_inputs(self):
-        # A tiny local stand-in records inputs. It cannot run a model.
-        binary = Path(os.environ["TERI_BIN"]).expanduser().resolve(strict=True)
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            store = home / "data"
-            cwd = home / "project"
-            cwd.mkdir()
-            stub = home / "stub"
-            stub.write_text('#!/bin/sh\ncat > "$HOME/input"\necho call >> "$HOME/calls"\n'
-                            'echo "Synthetic summary about the migrated conversation password=synthetic123456789"\n')
-            stub.chmod(0o700)
-            env = dict(HOME=tmp, TERI_HOME=str(store), PATH=os.defpath, TERI_SUMMARIZER="claude",
-                       TERI_CLAUDE_BIN=str(stub))
-            sid = str(uuid.uuid4())
-            path = home / ".claude" / "projects" / "bench" / f"{sid}.jsonl"
-            path.parent.mkdir(parents=True)
-            path.write_text("".join(
-                handoff.dumps(dict(timestamp=handoff.STAMP, sessionId=sid, cwd=str(cwd), **row)) + "\n"
-                for row in handoff.records("claude", sid, str(cwd), [("user", "task-alpha")])))
-
-            def pack(count):
-                output = subprocess.check_output([binary, "pack", sid, "--level", "3"], cwd=cwd,
-                                                 env=env, text=True, stderr=subprocess.PIPE, timeout=10)
-                self.assertEqual(len((home / "calls").read_text().splitlines()), count)
-                self.assertIn("Synthetic summary", Path(output.strip()).read_text())
-                return output
-
-            self.assertNotEqual(pack(1), pack(1))
-            cached, = (store / "summaries").glob("*.md")
-            self.assertNotIn("synthetic123456789", cached.read_text())
-            mtime = path.stat().st_mtime + 2
-            path.write_text(path.read_text().replace("task-alpha", "task-bravo"))
-            os.utime(path, (mtime, mtime))
-            pack(2)
-            self.assertIn("task-bravo", (home / "input").read_text())
-            (store / "compact-prompt.md").write_text("Summarize the decisions.")
-            pack(3)
-            pin = dict(fp="test", role="user", ts=None, text="pinned rule", at=0)
-            (store / "pins.json").write_text(handoff.dumps({f"claude:{sid}": [pin]}))
-            pack(4)
-            self.assertIn("pinned rule", (home / "input").read_text())
-            pack(4)
 
     def test_two_corrections_before_lossy_summary(self):
         # The first correction is far from both ends of a single user request.
@@ -117,6 +74,86 @@ class TransferCases(unittest.TestCase):
             ("user", "Investigate deploy DPL-913. Log follows.\n" + log),
             ("assistant", "No service restart was observed."),
         ], required=["DPL-913", "No service restart"], excluded=[secret_suffix])
+
+
+@unittest.skipUnless(os.environ.get("TERI_BIN"), "set TERI_BIN to the local teri executable")
+class PackCli(unittest.TestCase):
+    def setUp(self):
+        self.binary = Path(os.environ["TERI_BIN"]).expanduser().resolve(strict=True)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.cwd = self.home / "project"
+        self.cwd.mkdir()
+        self.env = dict(HOME=temp.name, TERI_HOME=str(self.home / "data"), PATH=temp.name)
+        # Trap both PATH lookups and explicit binary overrides, even on older builds.
+        for client in ("claude", "codex", "opencode"):
+            stub = self.home / client
+            stub.write_text('#!/bin/sh\necho "$0" >> "$HOME/calls"\nexit 1\n')
+            stub.chmod(0o700)
+            self.env[f"TERI_{client.upper()}_BIN"] = str(stub)
+        self.sid = str(uuid.uuid4())
+        self.path, self.data = handoff.write_session(self.home, self.cwd, "claude", self.sid, [
+            ("user", "Review the tax rules."),
+            ("summary", "Discount rounding is half-even."),
+            ("user", "Validate invoice Q-931."),
+        ])
+
+    def run_pack(self, *args):
+        p = subprocess.run([self.binary, "pack", self.sid, *args], cwd=self.cwd, env=self.env,
+                           text=True, capture_output=True, timeout=10)
+        self.assertFalse((self.home / "calls").exists(), "pack tried to launch a model client")
+        return p
+
+    def read_pack(self, *args):
+        p = self.run_pack(*args)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        path, = p.stdout.splitlines()
+        return Path(path).read_text(), p.stderr
+
+    def test_default_is_local_and_legacy_options_use_the_same_pack(self):
+        body, _ = self.read_pack()
+        self.assertIn("Discount rounding is half-even.", body)
+        self.assertIn("Validate invoice Q-931.", body)
+        for level in ("1", "2", "3"):
+            with self.subTest(level=level):
+                other, stderr = self.read_pack("--level", level)
+                self.assertEqual(other, body)
+                if level != "1":
+                    self.assertIn("--level", stderr)
+
+    def test_invalid_level_is_rejected(self):
+        for args in [("--level", "0"), ("--level", "4"), ("--level=abc",), ("--level",)]:
+            with self.subTest(args=args):
+                p = self.run_pack(*args)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("--level", p.stderr)
+                self.assertEqual(p.stdout, "")
+
+    def test_pre_compact_saves_the_same_local_pack(self):
+        expected, _ = self.read_pack()
+        event = dict(session_id=self.sid, transcript_path=str(self.path), cwd=str(self.cwd))
+        subprocess.run([self.binary, "hook", "pre-compact", "--client", "claude"],
+                       input=handoff.dumps(event), cwd=self.cwd, env=self.env, text=True,
+                       capture_output=True, check=True, timeout=10)
+        records = (self.home / "data/events.jsonl").read_text().splitlines()
+        result = json.loads(records[-1])
+        self.assertTrue(result["archived"])
+        self.assertEqual(Path(result["pack"]).read_text(), expected)
+        self.assertEqual(self.path.read_bytes(), self.data)
+        self.assertFalse((self.home / "calls").exists())
+
+    def test_merge_preserves_both_native_summaries_and_recent_turns(self):
+        other = str(uuid.uuid4())
+        handoff.write_session(self.home, self.cwd, "codex", other, [
+            ("user", "Review export formats."),
+            ("summary", "Export uses ISO-8859-1."),
+            ("user", "Send to the QA queue."),
+        ])
+        body, _ = self.read_pack(other)
+        for fact in ("Discount rounding is half-even.", "Export uses ISO-8859-1.",
+                     "Validate invoice Q-931.", "Send to the QA queue."):
+            self.assertIn(fact, body)
 
 
 if __name__ == "__main__":

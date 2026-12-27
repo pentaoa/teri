@@ -177,7 +177,7 @@ fn is_teri_status(v: &Value) -> bool {
 const PLUGIN_MARK: &str = "// teri: OpenCode compaction plugin";
 
 /// OpenCode plugin using the native `compaction` hook: it runs `teri hook pre-compact`
-/// (archive + L2 checkpoint) and adds what teri prints (shared prompt, pins, working
+/// (archive + handoff checkpoint) and adds what teri prints (shared prompt, pins, working
 /// state) to the summarizer's system prompt.
 fn plugin_js() -> String {
     let exe = serde_json::to_string(&exe()).unwrap_or_else(|_| "\"teri\"".into());

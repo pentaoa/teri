@@ -47,7 +47,7 @@ jobs:
           dist="teri-$GITHUB_REF_NAME-$TARGET"
           mkdir "$dist"
           cp "$bin" README.md README.en.md CHANGELOG.md LICENSE "$dist/"
-          cp -R docs "$dist/"
+          cp -R docs assets "$dist/"
           tar -czf "$dist.tar.gz" "$dist"
       - uses: actions/upload-artifact@v4
         with:

@@ -854,7 +854,7 @@ pub fn state(d: &Doc) -> State {
 }
 
 /// Markdown for the structured state.
-pub fn state_md(st: &State, git: Option<String>) -> String {
+pub fn state_md(st: &State) -> String {
     let mut o = String::new();
     if !st.goal.is_empty() {
         o.push_str("### 目标（最初的请求）\n\n");
@@ -907,9 +907,6 @@ pub fn state_md(st: &State, git: Option<String>) -> String {
         for e in &st.errors {
             o.push_str(&format!("{}\n\n", crate::ops::fence(e)));
         }
-    }
-    if let Some(g) = git {
-        o.push_str(&format!("### Git\n\n{g}\n\n"));
     }
     o
 }

@@ -108,22 +108,28 @@ def dumps(data):
     return json.dumps(data, ensure_ascii=False)
 
 
+def write_session(home, cwd, client, sid, events):
+    if client == "codex":
+        path = home / ".codex" / "sessions" / f"rollout-2026-01-01T00-00-00-{sid}.jsonl"
+    else:
+        path = home / ".claude" / "projects" / "bench" / f"{sid}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if client == "codex":
+        with (home / ".codex/session_index.jsonl").open("a") as index:
+            index.write(dumps(dict(id=sid, thread_name=TITLE)) + "\n")
+    data = "".join(dumps(dict(timestamp=STAMP, sessionId=sid, cwd=str(cwd), **row)) + "\n"
+                   for row in records(client, sid, str(cwd), events)).encode()
+    path.write_bytes(data)
+    return path, data
+
+
 def packs(client, case, events, builds, pin):
     sid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"teri/bench/{client}/{case}"))
     with tempfile.TemporaryDirectory(prefix="teri-bench-") as tmp:
         home = Path(tmp)
         cwd = home / "project"
         cwd.mkdir()
-        if client == "codex":
-            path = home / ".codex" / "sessions" / f"rollout-2026-01-01T00-00-00-{sid}.jsonl"
-        else:
-            path = home / ".claude" / "projects" / "bench" / f"{sid}.jsonl"
-        path.parent.mkdir(parents=True)
-        if client == "codex":
-            (home / ".codex/session_index.jsonl").write_text(dumps(dict(id=sid, thread_name=TITLE)) + "\n")
-        data = "".join(dumps(dict(timestamp=STAMP, sessionId=sid, cwd=str(cwd), **row)) + "\n"
-                       for row in records(client, sid, str(cwd), events)).encode()
-        path.write_bytes(data)
+        path, data = write_session(home, cwd, client, sid, events)
         for build, binary in builds.items():
             store = home / build
             env = dict(HOME=tmp, TERI_HOME=str(store), PATH=os.defpath, TZ="UTC", LANG="C")
@@ -136,17 +142,16 @@ def packs(client, case, events, builds, pin):
                 store.mkdir()
                 item = dict(fp="fixture", role="user", ts=None, text=msg, at=0)
                 (store / "pins.json").write_text(dumps({f"{client}:{sid}": [item]}))
-            for level in ("1", "2"):
-                start = time.perf_counter()
-                p = subprocess.run([binary, "pack", sid, "--level", level], cwd=cwd, env=env,
-                                   capture_output=True, text=True, timeout=30)
-                ms = (time.perf_counter() - start) * 1000
-                if p.returncode:
-                    raise RuntimeError(p.stderr)
-                body = Path(p.stdout.strip()).read_text()
-                if sid not in body or path.read_bytes() != data:
-                    raise RuntimeError("Wrong pack or modified input")
-                yield build, "L" + level, body, round(ms, 2)
+            start = time.perf_counter()
+            p = subprocess.run([binary, "pack", sid], cwd=cwd, env=env, capture_output=True,
+                               text=True, timeout=30)
+            ms = (time.perf_counter() - start) * 1000
+            if p.returncode:
+                raise RuntimeError(p.stderr)
+            body = Path(p.stdout.strip()).read_text()
+            if sid not in body or path.read_bytes() != data:
+                raise RuntimeError("Wrong pack or modified input")
+            yield build, body, round(ms, 2)
 
 
 QUESTIONS = """只使用给出的历史资料，输出下列字段的 JSON 对象，值为精确字符串。无法确定时填 null。
@@ -184,8 +189,8 @@ def score(body, facts, reader=None):
 def summarize(rows, fields):
     groups = {}
     for r in rows:
-        groups.setdefault((r["build"], r["level"]), []).append(r)
-    for (build, level), group in groups.items():
+        groups.setdefault(r["build"], []).append(r)
+    for build, group in groups.items():
         n = len(group)
         total = n * len(fields)
         hits = total - sum(len(r["missing"]) for r in group)
@@ -195,7 +200,7 @@ def summarize(rows, fields):
         timing = (f"  median/p95 {statistics.median(times):.1f}/{times[math.ceil(n * .95) - 1]:.1f} ms"
                   if build != "control" else "")
         kib = statistics.mean(r["bytes"] for r in group) / 1024
-        print(f"{build:10} {level:4} exact {hits}/{total} ({hits/total:.1%})  "
+        print(f"{build:10} exact {hits}/{total} ({hits/total:.1%})  "
               f"all-hard {hard}/{n}  stale-only {stale}/{n}  mean {kib:.1f} KiB{timing}")
         print("  missing:", {k: m for k in fields if (m := sum(k in r["missing"] for r in group))})
         if "wrong" in group[0]:
@@ -207,20 +212,19 @@ def summarize(rows, fields):
 
 def compare(rows):
     """Report paired field changes so a net gain cannot hide regressions."""
-    old = {(r["source"], r["case"], r["level"]): r for r in rows if r["build"] == "baseline"}
+    old = {(r["source"], r["case"]): r for r in rows if r["build"] == "baseline"}
     if not old:
         return
-    for level in ("L1", "L2"):
-        gains, losses = [], []
-        for r in rows:
-            if r["build"] != "current" or r["level"] != level:
-                continue
-            source, case = r["source"], r["case"]
-            before = set(old[source, case, level]["missing"])
-            after = set(r["missing"])
-            gains.extend(before - after)
-            losses.extend(f"{source}/{case}/{field}" for field in sorted(after - before))
-        print(f"{level} paired: +{len(gains)} -{len(losses)}", *losses)
+    gains, losses = [], []
+    for r in rows:
+        if r["build"] != "current":
+            continue
+        source, case = r["source"], r["case"]
+        before = set(old[source, case]["missing"])
+        after = set(r["missing"])
+        gains.extend(before - after)
+        losses.extend(f"{source}/{case}/{field}" for field in sorted(after - before))
+    print(f"paired: +{len(gains)} -{len(losses)}", *losses)
 
 
 def main():
@@ -244,9 +248,11 @@ def main():
         if score(raw, facts)["missing"]:
             raise RuntimeError("Fixture missing an answer")
         for client in ([args.source] if args.source else ("claude", "codex")):
-            contexts = [("control", "full", raw, 0)]
+            contexts = [("control", raw, 0)]
             contexts.extend(packs(client, case, events, builds, args.pin))
-            for build, level, body, ms in contexts:
+            for build, body, ms in contexts:
+                # Preserve schema 1 for comparing archived default (L1) rows.
+                level = "full" if build == "control" else "L1"
                 rows.append(dict(case=case, source=client, build=build, level=level,
                                  pack_ms=ms, **score(body, facts, reader)))
     summarize(rows, facts.keys())

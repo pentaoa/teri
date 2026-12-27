@@ -40,12 +40,29 @@ class BenchmarkTests(unittest.TestCase):
         self.assertFalse(handoff.score(both, facts)["stale_only"])
         self.assertFalse(handoff.score(both, facts)["hard_ok"])
 
+    @patch("handoff.subprocess.run")
+    def test_default_pack_runs_once_per_build(self, run):
+        def pack(args, cwd, **kwargs):
+            binary, operation, sid = args
+            self.assertEqual(operation, "pack")
+            path = cwd / (binary + ".md")
+            path.write_text(sid)
+            return SimpleNamespace(stdout=str(path), returncode=0)
+
+        run.side_effect = pack
+        events, _ = handoff.fixture("short")
+        builds = {"current": "new", "baseline": "old"}
+        packs = list(handoff.packs("codex", "short", events, builds, False))
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual([build for build, _, _ in packs], list(builds))
+        self.assertEqual(packs[0][1], packs[1][1])
+
     @patch("builtins.print")
     def test_paired_changes_report_losses_even_when_total_unchanged(self, output):
-        rows = [dict(source="claude", case="short", level="L1", build=build, missing=[missing])
+        rows = [dict(source="claude", case="short", build=build, missing=[missing])
                 for build, missing in [("current", "next"), ("baseline", "result")]]
         handoff.compare(rows)
-        output.assert_any_call("L1 paired: +1 -1", "claude/short/next")
+        output.assert_called_once_with("paired: +1 -1", "claude/short/next")
 
     @patch("handoff.subprocess.run")
     def test_reader_never_receives_the_answer_key(self, run):

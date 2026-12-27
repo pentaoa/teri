@@ -28,9 +28,7 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管�
   teri archive [--all] 归档当前项目（或全部项目）有新内容的会话，适合放进 cron
   teri ctx <会话ID>    上下文分析：用量、构成、压缩记录、能省下的
   teri slim <会话ID>   瘦身：复制出一个大段工具输出换成一行说明的新会话
-  teri pack <会话ID>... [--level 1/2/3]
-                       给多个 ID 时合并成一个交接包
-                       生成压缩包，打印路径（3 = 调用 claude / codex 写摘要）
+  teri pack <会话ID>... 本地生成交接包，打印路径。多个 ID 合并为一份
   teri fork <会话ID> [--turn N]
                        分叉：保留前 N 轮（默认全部），打印继续新会话的命令
   teri stats [目录] [--all] [--days N]
@@ -50,7 +48,7 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管�
 
 界面里：↑↓ 选择，→ 进入，← 返回，⏎ 操作菜单，Esc 返回或退出，? 帮助
 
-数据：~/.local/share/teri（项目名单、索引缓存、archive/ 归档、packs/ 压缩包）
+数据：~/.local/share/teri（项目名单、索引缓存、archive/ 归档、packs/ 交接包）
 导出：~/teri-exports/<项目>/
 环境变量：TERI_HOME、TERI_EXPORT_DIR、TERI_CLAUDE_BIN、TERI_CODEX_BIN、
           TERI_OPENCODE_BIN、TERI_OPENCODE_DB、TERI_SUMMARIZER、
@@ -59,11 +57,15 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管�
 "#;
 
 fn main() {
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let cmd = argv.first().cloned().unwrap_or_default();
+    // Keep Rust's broken-pipe handling where we write to a client via stdin.
+    // A client closing its pipe must allow handoff to fall back to a file.
+    if !matches!(cmd.as_str(), "" | "open" | "brief") {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     let args = Args::parse(argv.get(1..).unwrap_or(&[]));
     let res = match cmd.as_str() {
         "" => here(),
@@ -590,6 +592,13 @@ fn ctx_cmd(args: &Args) -> R<()> {
 }
 
 fn pack_cmd(args: &Args) -> R<()> {
+    // Keep old scripts working, without exposing a mode selector or invoking a model.
+    args.check_options(&["level"], &[])?;
+    match args.opt("level") {
+        None | Some("1") => {}
+        Some("2" | "3") => eprintln!("teri › --level 已停用，将生成默认交接包。"),
+        Some(_) => return Err("无效的 --level 参数，请直接使用 teri pack <会话ID>".into()),
+    }
     if args.pos.len() > 1 {
         let all = scan();
         let mut list = vec![];
@@ -616,21 +625,15 @@ fn pack_cmd(args: &Args) -> R<()> {
         return Ok(());
     }
     let s = find_session(args)?;
-    let lv = match args.opt("level").unwrap_or("1") {
-        "2" => pack::Level::State,
-        "3" => pack::Level::Ai,
-        _ => pack::Level::Brief,
-    };
     let reg = Registry::load()?;
     let project = reg
         .find(&s.meta.cwd)
         .map(|i| reg.projects[i].path.clone())
         .unwrap_or_else(|| s.meta.cwd.clone());
-    let p = pack::build(&s, &project, lv)?;
+    let p = pack::build(&s, &project, None)?;
     let path = pack::write(&s, &p)?;
     eprintln!(
-        "{}，约 {} token（原上下文约 {}）{}",
-        p.level.label(),
+        "交接包约 {} token（原上下文约 {}）{}",
         human_tokens(p.tokens),
         human_tokens(p.source_tokens),
         if p.redactions > 0 {

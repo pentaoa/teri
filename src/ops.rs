@@ -269,23 +269,6 @@ pub fn tool_summary(text: &str) -> String {
     format!("{name}$ {}", cmds.join("\n$ "))
 }
 
-// ---------------------------------------------------------------- git
-
-pub fn git_summary(dir: &str) -> Option<String> {
-    let run = |args: &[&str]| -> Option<String> {
-        let o = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
-        o.status
-            .success()
-            .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
-    let branch = run(&["rev-parse", "--abbrev-ref", "HEAD"])?;
-    let head = run(&["log", "-1", "--format=%h %s"]).unwrap_or_default();
-    let dirty = run(&["status", "--porcelain"]).map(|s| s.lines().count()).unwrap_or(0);
-    Some(format!(
-        "分支 `{branch}`，最新提交 `{head}`，{dirty} 个文件有未提交改动"
-    ))
-}
-
 // ---------------------------------------------------------------- markdown / pack
 
 pub fn fence(t: &str) -> String {
@@ -414,7 +397,7 @@ impl ExportKind {
             ExportKind::Chat => "Markdown（只含对话）",
             ExportKind::Full => "Markdown（含工具调用和输出）",
             ExportKind::Raw => "原始 JSONL（可原生恢复）",
-            ExportKind::Pack => "压缩交接包（给另一个模型读）",
+            ExportKind::Pack => "交接包（给另一个模型读）",
         }
     }
 }
@@ -446,7 +429,7 @@ pub fn export(s: &Session, kind: ExportKind, project: &str) -> R<(PathBuf, usize
             )
         }
         ExportKind::Pack => {
-            let p = crate::pack::build(s, project, crate::pack::Level::Brief)?;
+            let p = crate::pack::build(s, project, None)?;
             (format!("{base}-pack.md"), p.text.into_bytes(), p.redactions)
         }
         ExportKind::Raw if s.client == Client::OpenCode => {

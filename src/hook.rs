@@ -1,6 +1,6 @@
 //! `teri hook <event> --client <c>`: what the compaction hooks run.
 //!
-//! - pre-compact: archive the full transcript, write an L2 pack as a checkpoint and log
+//! - pre-compact: archive the full transcript, write a handoff pack as a checkpoint and log
 //!   the event. For Claude, stdout becomes the compaction instructions, so print teri's
 //!   compaction prompt plus pinned messages.
 //! - session-start (source = compact): re-inject pinned messages and the structured
@@ -87,7 +87,7 @@ fn pre_compact(c: Client, v: &Value) -> R<()> {
                             commands: vec![],
                             errors: vec![],
                         };
-                        out.push_str(&context::state_md(&lean, None));
+                        out.push_str(&context::state_md(&lean));
                     }
                 }
             }
@@ -106,7 +106,7 @@ fn pre_compact(c: Client, v: &Value) -> R<()> {
         s.meta.cwd.clone()
     };
     let d = pack::load(&s)?;
-    let p = pack::build_from(&s, &project, pack::Level::State, &d)?;
+    let p = pack::build_from(&s, &project, &d, None);
     let path = pack::write(&s, &p)?;
     log(json!({
         "event": "pre-compact",
@@ -136,7 +136,7 @@ pub fn reinject(s: &Session, d: &context::Doc) -> String {
             errors: vec![],
         };
         o.push_str("## 压缩前的工作状态（teri 提取）\n\n");
-        o.push_str(&context::state_md(&lean, None));
+        o.push_str(&context::state_md(&lean));
     }
     if o.is_empty() {
         return o;

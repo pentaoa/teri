@@ -104,7 +104,7 @@ struct Note<'a> {
 pub(super) struct Highlights<'a>(Vec<Note<'a>>);
 
 impl<'a> Highlights<'a> {
-    pub fn collect(d: &'a Doc) -> Self {
+    pub fn collect(d: &'a Doc, include_dialogue: bool) -> Self {
         let commands: HashSet<_> = d
             .evs
             .iter()
@@ -116,6 +116,9 @@ impl<'a> Highlights<'a> {
         // duplicates of text already present in the body.
         let mut notes = vec![];
         for (kind, max) in [(K::User, 36), (K::Result, 8), (K::Assistant, 12)] {
+            if kind != K::Result && !include_dialogue {
+                continue;
+            }
             let limit = notes.len() + max;
             for (i, event) in d.evs.iter().enumerate().rev().filter(|(_, e)| e.k == kind) {
                 let parts = match kind {
@@ -208,7 +211,7 @@ mod tests {
             json!({"type":"user","isCompactSummary":true,"message":{"content":"import ongoing"}}),
             json!({"type":"user","message":{"content":"不要发布"}}),
         ]);
-        let out = Highlights::collect(&d).render("", "不要发布", 500);
+        let out = Highlights::collect(&d, true).render("", "不要发布", 500);
         assert!(out.contains("December snapshot instead."));
         assert!(!out.contains("旧。"));
         assert!(!out.contains("不要发布"));
@@ -237,7 +240,7 @@ mod tests {
             ]}}));
         }
         let d = doc(lines);
-        let out = Highlights::collect(&d).render("", "", 500);
+        let out = Highlights::collect(&d, true).render("", "", 500);
         assert!(out.contains("42 passed") && out.contains("val loss: 0.21"));
         for unwanted in ["noise", "password", "unrelated", "finishing"] {
             assert!(!out.contains(unwanted));
@@ -251,7 +254,7 @@ mod tests {
         let d = doc((0..100)
             .map(|i| json!({"type":"user","message":{"content":format!("must use version {i}")}}))
             .collect());
-        let h = Highlights::collect(&d);
+        let h = Highlights::collect(&d, true);
         assert!(h.render("", "", 0).is_empty());
         let out = h.render("", "", 1200);
         assert!(est_tokens(&out) <= 1200);

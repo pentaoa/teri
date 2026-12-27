@@ -2,6 +2,22 @@
 
 All notable changes to teri. 中文在前，English follows each section.
 
+## v1.1.0
+
+### 中文
+
+- 交接只保留原来的 L1。选中会话按 `t` 预览，按回车转交，按 `e` 可先编辑。按 `z` 再回车只保存交接包。预览、合并和压缩前保存的交接包都在本地生成。
+- 在 Claude Code 和 Codex 之间转交时，teri 尝试沿用原生标题。Codex 支持直接载入时会把交接包写入新会话，遇到不支持该功能或提前关闭连接的客户端，会提示通过文件交接。原会话保持不变。
+- 交接预览只生成一份内容，优先保留用户的更正、限制、关键决定和部分测试结果。长消息截短前先遮盖可识别的密钥，编辑后再次检查。保存后文件若被改动，需要重新核对。
+- 旧脚本可以继续使用 `--level 1`。`--level 2` 和 `--level 3` 会提示改用默认交接包，生成时不会调用模型。已有交接文件和摘要缓存保留在磁盘上。
+
+### English
+
+- Handoffs now use a single local format based on the previous L1. Press `t` to preview, optionally `e` to edit, then Enter to transfer. Press `z` then Enter to save a pack. Merged sessions and pre-compaction checkpoints use the same format.
+- Transfers between Claude Code and Codex try to keep the original native title. Codex loads the pack into a new thread when supported and falls back to a file if the client lacks support or closes the connection early. The original session stays intact.
+- Previews build one pack and prioritize corrections, constraints, decisions and selected test results. teri masks recognizable secrets before shortening long messages and checks edited packs again. Files changed after preview require another review.
+- Older scripts can still pass `--level 1`. Passing `--level 2` or `--level 3` prints a warning and generates the same local pack without calling a model. Existing files and cached summaries remain on disk.
+
 ## v1.0.0
 
 ### 中文

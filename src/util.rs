@@ -299,10 +299,6 @@ pub fn parse_ts(s: &str) -> Option<i64> {
 
 // ---------------------------------------------------------------- hashing / random
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    hex(&Sha256::digest(data))
-}
-
 pub fn hex(b: &[u8]) -> String {
     const H: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(b.len() * 2);

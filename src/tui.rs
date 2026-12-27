@@ -6,7 +6,7 @@ use crate::context;
 use crate::marks::{self, Mark};
 use crate::model::*;
 use crate::ops::{self, ExportKind, Msg};
-use crate::pack::{self, Level, Pack, LEVELS};
+use crate::pack::{self, Pack};
 use crate::pins;
 use crate::policy::{self, Policy, Scope};
 use crate::util::*;
@@ -391,27 +391,24 @@ struct PackView {
     title: String,
     from: Client,
     target: Option<Client>,
-    level: usize,
-    packs: [Option<Result<Pack, String>>; 3],
-    loading: [bool; 3],
-    /// pack files the user edited in $EDITOR, per level
-    edited: [Option<PathBuf>; 3],
-    edit_error: [Option<String>; 3],
-    /// Wrapped text for the current level and viewport width.
-    wrapped: Option<(usize, usize, Vec<String>)>,
+    /// None while the background worker is building the preview.
+    pack: Option<Result<Pack, String>>,
+    edited: Option<PathBuf>,
+    edit_error: Option<String>,
+    /// Wrapped preview, cached by viewport width.
+    wrapped: Option<(usize, Vec<String>)>,
     scroll: usize,
     height: usize,
 }
 
 impl PackView {
     fn finish_edit(&mut self, success: bool) {
-        let i = self.level;
-        let (Some(path), Some(Ok(pack))) = (&self.edited[i], &mut self.packs[i]) else {
+        let (Some(path), Some(Ok(pack))) = (&self.edited, &mut self.pack) else {
             return;
         };
         self.wrapped = None;
         self.scroll = 0;
-        self.edit_error[i] = if success {
+        self.edit_error = if success {
             pack.apply_edit(path).err()
         } else {
             Some("编辑器没有正常退出，请按 e 重新编辑".into())
@@ -463,7 +460,7 @@ impl Viewer {
 }
 
 enum Bg {
-    Pack(u64, Level, Result<Pack, String>),
+    Pack(u64, Result<Pack, String>),
     Report(String, Result<Vec<String>, String>),
     Scanned(Vec<Session>, u64),
     Progress(String),
@@ -706,22 +703,16 @@ impl App {
                     }
                 }
                 Bg::Progress(t) => self.busy = Some(t),
-                Bg::Pack(request, lv, r) => {
+                Bg::Pack(request, r) => {
                     let Some(Modal::Pack(pv)) = self.modals.last_mut() else {
                         continue;
                     };
                     if pv.request != request {
                         continue;
                     }
-                    let i = LEVELS.iter().position(|l| *l == lv).unwrap_or(0);
-                    pv.loading[i] = false;
-                    pv.packs[i] = Some(r);
-                    if pv.level == i {
-                        pv.wrapped = None;
-                    }
-                    if !pv.loading.iter().any(|x| *x) {
-                        self.busy = None;
-                    }
+                    pv.pack = Some(r);
+                    pv.wrapped = None;
+                    self.busy = None;
                 }
                 Bg::Report(key, r) => {
                     self.busy = None;
@@ -941,7 +932,7 @@ impl App {
         for c in targets {
             items.push(item(
                 "⇄",
-                format!("压缩后转到 {} 继续", c.label()),
+                format!("转到 {} 继续", c.label()),
                 "跨产品交接",
                 Act::Continue(c),
             ));
@@ -949,8 +940,8 @@ impl App {
         items.extend([
             item(
                 "↻",
-                format!("压缩后开新的 {} 会话", s.client.label()),
-                "上下文太长时用",
+                format!("在 {} 新会话里继续", s.client.label()),
+                "带上交接包",
                 Act::Continue(s.client),
             ),
             Item {
@@ -966,7 +957,7 @@ impl App {
                     Act::Slim,
                 )
             },
-            item("✎", "只生成压缩包", "L1 / L2 / L3", Act::PackOnly),
+            item("✎", "只生成交接包", "z", Act::PackOnly),
             item("✐", "改名…", "写回客户端自己的标题", Act::RenameAsk),
             item("★", if starred { "取消星标" } else { "加星标" }, "s", Act::Star),
             item("✎", "备注…", "只存在 teri 里", Act::NoteAsk),
@@ -1186,7 +1177,7 @@ impl App {
             }
             Act::MemoryMenu => {
                 let st = crate::memory::status(&proj_dir);
-                let who = pack::summarizer(Client::Claude)
+                let who = crate::memory::summarizer(Client::Claude)
                     .map(|c| c.label())
                     .unwrap_or("（没找到 claude / codex）");
                 let lines = vec![
@@ -1586,59 +1577,23 @@ impl App {
             title: s.title(),
             from: s.client,
             target,
-            level: 0,
-            packs: [None, None, None],
-            loading: [true, true, false],
-            edited: [None, None, None],
-            edit_error: [None, None, None],
+            pack: None,
+            edited: None,
+            edit_error: None,
             wrapped: None,
             scroll: 0,
             height: 20,
         })));
         let proj_dir = self.cur_project().map(|p| p.path.clone()).unwrap_or_else(|| ".".into());
-        self.busy = Some("生成压缩包…".into());
-        let tx = self.tx.clone();
-        std::thread::spawn(move || match pack::load(&s) {
-            Ok(d) => {
-                for lv in [Level::Brief, Level::State] {
-                    let r = pack::build_for(&s, &proj_dir, lv, &d, target);
-                    let _ = tx.send(Bg::Pack(request, lv, r));
-                }
-                if let Some(cached) = pack::cached_preview(&s, &proj_dir, &d) {
-                    let _ = tx.send(Bg::Pack(request, Level::Ai, cached));
-                }
-            }
-            Err(e) => {
-                for lv in [Level::Brief, Level::State] {
-                    let _ = tx.send(Bg::Pack(request, lv, Err(e.clone())));
-                }
-            }
-        });
-    }
-
-    fn compute_ai(&mut self) {
-        let Some(s) = self.cur_session().cloned() else { return };
-        let Some(Modal::Pack(pv)) = self.modals.last_mut() else {
-            return;
-        };
-        if pv.key != s.key() {
-            return self.say("请重新选择会话", false);
-        }
-        let request = pv.request;
-        pv.wrapped = None;
-        pv.loading[2] = true;
-        pv.packs[2] = None;
-        let proj_dir = self.cur_project().map(|p| p.path.clone()).unwrap_or_else(|| ".".into());
-        let who = pack::summarizer(s.client).map(|c| c.label()).unwrap_or("模型");
-        self.busy = Some(format!("{who} 正在写摘要…"));
+        self.busy = Some("生成交接包…".into());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let r = pack::build(&s, &proj_dir, Level::Ai);
-            let _ = tx.send(Bg::Pack(request, Level::Ai, r));
+            let r = pack::build(&s, &proj_dir, target);
+            let _ = tx.send(Bg::Pack(request, r));
         });
     }
 
-    /// Write the current level to disk and open it in $EDITOR; Enter then uses the edited file.
+    /// Write the preview once and reuse the same file for subsequent edits.
     fn pack_edit(&mut self) {
         let Some(s) = self.cur_session().cloned() else { return };
         let Some(Modal::Pack(pv)) = self.modals.last_mut() else {
@@ -1647,16 +1602,15 @@ impl App {
         if pv.key != s.key() {
             return self.say("请重新选择会话", false);
         }
-        let i = pv.level;
-        let path = match (&pv.edited[i], &pv.packs[i]) {
+        let path = match (&pv.edited, &pv.pack) {
             (Some(p), _) => p.clone(),
             (None, Some(Ok(p))) => match pack::write(&s, p) {
                 Ok(x) => x,
-                Err(e) => return self.say(format!("写入压缩包失败：{e}"), false),
+                Err(e) => return self.say(format!("写入交接包失败：{e}"), false),
             },
-            _ => return self.say("这一级还没生成", false),
+            _ => return self.say("交接包尚未生成", false),
         };
-        pv.edited[i] = Some(path.clone());
+        pv.edited = Some(path.clone());
         let ed = std::env::var("VISUAL")
             .or_else(|_| std::env::var("EDITOR"))
             .unwrap_or_else(|_| "vi".into());
@@ -1669,29 +1623,10 @@ impl App {
         let Some(Modal::Pack(pv)) = self.modals.last() else {
             return;
         };
-        let i = pv.level;
         let (target, from) = (pv.target, pv.from);
-        if pv.loading[i] {
-            return;
-        }
-        let p = match &pv.packs[i] {
-            None if LEVELS[i] == Level::Ai => {
-                if pack::summarizer(from).is_none() {
-                    self.say("没找到 claude 或 codex，无法生成模型摘要", false);
-                } else {
-                    self.compute_ai();
-                }
-                return;
-            }
-            Some(Err(_)) if LEVELS[i] == Level::Ai => {
-                self.compute_ai();
-                return;
-            }
-            Some(Ok(p)) => p.clone(),
-            _ => return,
-        };
-        let edited = pv.edited[i].clone();
-        if let Some(error) = &pv.edit_error[i] {
+        let Some(Ok(p)) = &pv.pack else { return };
+        let edited = pv.edited.clone();
+        if let Some(error) = &pv.edit_error {
             return self.say(error.clone(), false);
         }
         if let Some(file) = &edited {
@@ -1713,22 +1648,23 @@ impl App {
         {
             title.clear();
         }
-        self.modals.clear();
         let path = match edited {
             Some(x) => x,
-            None => match pack::write(&s, &p) {
+            None => match pack::write(&s, p) {
                 Ok(x) => x,
-                Err(e) => return self.say(format!("写入压缩包失败：{e}"), false),
+                Err(e) => return self.say(format!("写入交接包失败：{e}"), false),
             },
         };
+        let tokens = human_tokens(p.tokens);
+        let source_tokens = human_tokens(p.source_tokens);
+        let redactions = p.redactions;
+        self.modals.clear();
         match target {
             Some(to) => {
                 let banner = format!(
-                    "teri › 把 {} 会话 {} 压缩为 {}（{} token），在 {} 新会话里继续",
-                    s.client.label(),
+                    "teri › {} 会话 {} 的交接包约 {tokens} token，在 {} 新会话里继续",
+                    from.label(),
                     s.short_id(),
-                    p.level.label(),
-                    human_tokens(p.tokens),
                     to.label()
                 );
                 // Prepare the native thread after restoring the terminal.
@@ -1738,16 +1674,11 @@ impl App {
                 ));
             }
             None => self.info_with_open(
-                "压缩包已生成",
+                "交接包已生成",
                 vec![
-                    format!(
-                        "{}，约 {} token（原上下文约 {}）",
-                        p.level.label(),
-                        human_tokens(p.tokens),
-                        human_tokens(p.source_tokens)
-                    ),
-                    if p.redactions > 0 {
-                        format!("已遮盖 {} 处疑似密钥", p.redactions)
+                    format!("交接包约 {tokens} token（原上下文约 {source_tokens}）"),
+                    if redactions > 0 {
+                        format!("已遮盖 {redactions} 处疑似密钥")
                     } else {
                         "未发现疑似密钥".into()
                     },
@@ -2087,18 +2018,6 @@ impl App {
             Modal::Pack(pv) => {
                 let page = pv.height.saturating_sub(2).max(1);
                 match k.code {
-                    KeyCode::Left | KeyCode::Char('h') => {
-                        pv.level = (pv.level + 2) % 3;
-                        pv.scroll = 0;
-                    }
-                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
-                        pv.level = (pv.level + 1) % 3;
-                        pv.scroll = 0;
-                    }
-                    KeyCode::Char(c @ '1'..='3') => {
-                        pv.level = c as usize - '1' as usize;
-                        pv.scroll = 0;
-                    }
                     KeyCode::Up | KeyCode::Char('k') => pv.scroll = pv.scroll.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => pv.scroll += 1,
                     KeyCode::PageUp => pv.scroll = pv.scroll.saturating_sub(page),
@@ -2223,7 +2142,7 @@ impl App {
                             v.width = 0;
                             self.say(
                                 if on {
-                                    "已钉住：以后的压缩包和压缩钩子都会保留这条"
+                                    "已钉住，交接包和压缩钩子都会保留这条"
                                 } else {
                                     "已取消钉住"
                                 },
@@ -2774,11 +2693,10 @@ impl App {
                 Modal::Confirm { .. } => vec![("←→", "选择"), ("⏎", "确定"), ("Esc", "取消")],
                 Modal::Input { .. } => vec![("⏎", "保存"), ("Esc", "取消")],
                 Modal::Search { .. } => vec![("⏎", "搜索 / 打开"), ("↑↓", "选择"), ("Esc", "关闭")],
-                Modal::Pack(_) => vec![
-                    ("←→", "级别"),
+                Modal::Pack(pv) => vec![
                     ("↑↓", "滚动"),
                     ("e", "编辑"),
-                    ("⏎", "生成 / 使用"),
+                    ("⏎", if pv.target.is_some() { "交接" } else { "保存" }),
                     ("Esc", "取消"),
                 ],
                 Modal::Policy(_) => vec![("↑↓", "选择"), ("←→", "修改"), ("⏎", "保存"), ("Esc", "放弃")],
@@ -3053,9 +2971,9 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
     let r = big_rect(area);
     f.render_widget(Clear, r);
     let title = match pv.target {
-        Some(to) if to == pv.from => format!("压缩后开新的 {} 会话：{}", to.label(), fit(&pv.title, 36)),
-        Some(to) => format!("压缩后转到 {} 继续：{}", to.label(), fit(&pv.title, 36)),
-        None => format!("生成压缩包：{}", fit(&pv.title, 40)),
+        Some(to) if to == pv.from => format!("在 {} 新会话里继续  {}", to.label(), fit(&pv.title, 36)),
+        Some(to) => format!("转到 {} 继续  {}", to.label(), fit(&pv.title, 36)),
+        None => format!("交接包预览  {}", fit(&pv.title, 40)),
     };
     let b = modal_block(&title);
     let inner = b.inner(r).inner(Margin {
@@ -3063,39 +2981,9 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
         horizontal: 1,
     });
     f.render_widget(b, r);
-    let [tabs, stats, sep, body] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(3),
-        Constraint::Length(1),
-        Constraint::Min(3),
-    ])
-    .areas(inner);
-    let mut t = vec![];
-    for (i, lv) in LEVELS.iter().enumerate() {
-        let size = if pv.loading[i] {
-            "…".to_string()
-        } else {
-            match &pv.packs[i] {
-                Some(Ok(p)) => human_tokens(p.tokens),
-                Some(Err(_)) => "失败".into(),
-                None => "未生成".into(),
-            }
-        };
-        let txt = format!(" {}  {size} ", lv.label());
-        t.push(if i == pv.level {
-            Span::styled(txt, Style::new().fg(Color::Rgb(24, 24, 37)).bg(ACCENT).bold())
-        } else {
-            Span::styled(txt, Style::new().fg(MUTED))
-        });
-        t.push(Span::raw("  "));
-    }
-    f.render_widget(Paragraph::new(Line::from(t)), tabs);
-    let lv = LEVELS[pv.level];
-    let mut st = vec![Line::styled(
-        format!("{}：{}", lv.label(), lv.hint()),
-        Style::new().fg(MUTED),
-    )];
-    if let Some(Ok(p)) = &pv.packs[pv.level] {
+    let [stats, sep, body] =
+        Layout::vertical([Constraint::Length(2), Constraint::Length(1), Constraint::Min(3)]).areas(inner);
+    if let Some(Ok(p)) = &pv.pack {
         let mut l = vec![Span::styled(
             format!(
                 "当前上下文约 {} → 交接包约 {} token",
@@ -3104,8 +2992,8 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
             ),
             Style::new().fg(GREEN),
         )];
-        if p.native_summary && pv.edited[pv.level].is_none() {
-            l.push(Span::styled("  用了原生压缩摘要", Style::new().fg(MAGENTA)));
+        if p.native_summary && pv.edited.is_none() {
+            l.push(Span::styled("  含原生摘要", Style::new().fg(MAGENTA)));
         }
         if p.redactions > 0 {
             l.push(Span::styled(
@@ -3113,60 +3001,32 @@ fn draw_pack(f: &mut Frame, pv: &mut PackView, area: Rect) {
                 Style::new().fg(YELLOW),
             ));
         }
-        st.push(Line::from(l));
-        let info = if pv.edited[pv.level].is_some() {
+        let info = if pv.edit_error.is_some() {
+            "请修正编辑文件后再继续".to_string()
+        } else if pv.edited.is_some() {
             "已编辑，请核对下方内容".to_string()
         } else {
             p.coverage()
         };
-        st.push(Line::styled(info, Style::new().fg(MUTED)));
+        let st = vec![Line::from(l), Line::styled(info, Style::new().fg(MUTED))];
+        f.render_widget(Paragraph::new(st), stats);
     }
-    f.render_widget(Paragraph::new(st), stats);
     f.render_widget(
         Paragraph::new(Line::styled("─".repeat(sep.width as usize), Style::new().fg(BORDER))),
         sep,
     );
     pv.height = body.height as usize;
     let w = body.width as usize;
-    let i = pv.level;
-    if !matches!(&pv.wrapped, Some((level, width, _)) if *level == i && *width == w) {
-        let lines = if let Some(e) = &pv.edit_error[i] {
-            vec![
-                String::new(),
-                format!("编辑失败：{e}"),
-                "请按 e 重新编辑，或按 Esc 退出".into(),
-            ]
-        } else if pv.loading[i] {
-            vec![String::new(), "生成中…".into()]
-        } else {
-            match &pv.packs[i] {
-                Some(Ok(p)) => wrap(&p.text, w.saturating_sub(1)),
-                Some(Err(e)) => {
-                    let mut v = vec![String::new(), format!("生成失败：{e}")];
-                    if lv == Level::Ai {
-                        v.push(String::new());
-                        v.push("按 ⏎ 重试".into());
-                    }
-                    v
-                }
-                None => {
-                    let who = pack::summarizer(pv.from)
-                        .map(|c| c.label())
-                        .unwrap_or("（未找到 claude / codex）");
-                    vec![
-                        String::new(),
-                        format!("按 ⏎ 用 {who} 在后台写一份交接摘要。"),
-                        String::new(),
-                        "会调用你自己的命令行工具（无工具、不保存会话），消耗少量额度；".into(),
-                        "结果按会话缓存，会话没有新内容时不会重复生成。".into(),
-                        format!("提示词：{}", tilde(&pack::prompt_path().display().to_string())),
-                    ]
-                }
-            }
+    if !matches!(&pv.wrapped, Some((width, _)) if *width == w) {
+        let lines = match (&pv.pack, &pv.edit_error) {
+            (_, Some(e)) => vec![format!("编辑失败：{e}"), "请按 e 重新编辑，或按 Esc 退出".into()],
+            (None, _) => vec!["生成交接包…".into()],
+            (Some(Err(e)), _) => vec![format!("生成交接包失败：{e}")],
+            (Some(Ok(p)), _) => wrap(&p.text, w.saturating_sub(1)),
         };
-        pv.wrapped = Some((i, w, lines));
+        pv.wrapped = Some((w, lines));
     }
-    let text = &pv.wrapped.as_ref().unwrap().2;
+    let text = &pv.wrapped.as_ref().unwrap().1;
     let max = text.len().saturating_sub(pv.height);
     pv.scroll = pv.scroll.min(max);
     let out: Vec<Line> = text
@@ -3548,16 +3408,16 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
                 ("↑ ↓", "选择"),
                 ("→", "进入：项目 → 会话 → 全文"),
                 ("←", "返回上一层"),
-                ("⏎", "打开操作菜单（继续、转移、压缩、导出、归档…）"),
+                ("⏎", "打开操作菜单（继续、交接、导出、归档…）"),
                 ("Esc", "返回 / 关闭 / 退出"),
                 ("", ""),
                 ("/", "搜索会话标题和 ID"),
                 ("b", "会话列表按磁盘占用降序排列，再按恢复最近更新"),
                 ("c", "继续选中的会话"),
-                ("t", "压缩后转到另一个产品继续"),
-                ("z", "生成压缩包（L1 / L2 / L3）"),
+                ("t", "转到另一个产品继续"),
+                ("z", "只生成交接包"),
                 ("i", "上下文分析"),
-                ("p", "全文里：钉住当前消息，压缩时必定保留"),
+                ("p", "全文里钉住当前消息，交接时保留"),
                 ("f", "全文里：从当前这一轮分叉出新会话"),
                 ("S", "全文搜索本项目所有会话"),
                 ("s", "加 / 取消星标（搜索 ★ 只看星标）"),
@@ -3635,7 +3495,10 @@ fn event_loop(term: &mut DefaultTerminal, app: &mut App) -> R<()> {
             app.rescan();
             continue;
         }
-        let timeout = Duration::from_millis(if app.viewer.is_none() && app.preview.pending() {
+        // Both previews arrive on the background channel. Waiting a full busy
+        // animation tick makes even a ready handoff feel slow.
+        let loading_pack = matches!(app.modals.last(), Some(Modal::Pack(pv)) if pv.pack.is_none());
+        let timeout = Duration::from_millis(if loading_pack || (app.viewer.is_none() && app.preview.pending()) {
             18
         } else if app.busy.is_some() {
             80
@@ -3697,20 +3560,40 @@ mod storage_tests {
     }
 
     #[test]
+    fn pack_shortcuts_open_one_scrollable_preview() {
+        let mut app = app();
+        for (key, target) in [('t', Some(Client::Codex)), ('z', None)] {
+            app.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+            let request = app.pack_request;
+            for code in [KeyCode::Down, KeyCode::Right, KeyCode::Tab, KeyCode::Char('3')] {
+                app.key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+            let Some(Modal::Pack(pv)) = app.modals.last() else {
+                panic!("missing preview")
+            };
+            assert_eq!(pv.target, target);
+            assert_eq!(pv.scroll, 1);
+            assert_eq!(pv.request, request);
+            assert!(app.pending.is_none());
+            app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(app.modals.is_empty());
+            assert!(app.busy.is_none());
+        }
+    }
+
+    #[test]
     fn earlier_pack_cannot_replace_a_new_preview_of_the_same_session() {
         let mut app = app();
         app.open_pack(None);
         let old = app.pack_request;
         app.open_pack(Some(Client::Codex));
-        app.tx
-            .send(Bg::Pack(old, Level::Brief, Err("STALE".to_string())))
-            .unwrap();
+        app.tx.send(Bg::Pack(old, Err("STALE".to_string()))).unwrap();
         app.poll_bg();
         let Some(Modal::Pack(pv)) = app.modals.last() else {
             panic!("missing preview")
         };
         assert_ne!(old, pv.request);
-        assert!(!matches!(&pv.packs[0], Some(Err(e)) if e == "STALE"));
+        assert!(!matches!(&pv.pack, Some(Err(e)) if e == "STALE"));
     }
 
     #[test]

@@ -42,7 +42,7 @@ Sizes use file lengths and exclude historical archive copies, indexes, handoff p
 
 - ↑ ↓ scroll one line; PgUp / PgDn scroll a page; Home / End jump to the start or end.
 - ← → jump to the previous or next prompt. The bottom-right corner shows which turn you are on.
-- `n` / `N` jump to the next / previous message; the current one is marked ▸. Press `p` to pin it: pinned messages are kept verbatim in every pack, and the compaction hooks put them back after compaction.
+- Press `n` / `N` to jump to the next / previous message. Press `p` to pin the message marked ▸ for the handoff pack. Compaction hooks also use your pins.
 - A native compaction shows as a magenta divider (trigger and tokens before) followed by "⟳ compaction summary".
 - `t` or Tab shows or hides tool calls, tool output and reasoning summaries, and keeps your place.
 - Enter opens the session's action menu; Esc goes back to the list.
@@ -53,47 +53,29 @@ Press Enter on a session and choose 继续这个会话 (resume), or press `c`. t
 
 A session whose original file is gone (◌) has to be restored from the archive before you can resume it.
 
-## Compressing and handing off
+## Handing off a session
 
 ### From Claude Code to Codex (GPT)
 
-1. Check that `codex` works locally. Run `teri` in the project and select the `CL` session in the list. Press Esc first if you are in the full reader.
-2. Press `t` or choose “Compress and continue in Codex” from the Enter menu. Check the target in the preview title.
-3. Press `2` for L2. Wait for the preview, scroll with ↑ ↓ and check the goal, progress and next steps. Press `e` to edit or Esc to cancel.
-4. Press Enter. teri opens a new Codex session in the project directory and asks it to recap the task, constraints and progress and wait for confirmation. Review its recap before continuing.
+1. Run `teri` in the project and select a `CL` session in the session list. If you are in the reader, press `Esc` to return to the list.
+2. Press `t` to preview the handoff pack, or press Enter and choose 转到 Codex 继续 (Continue in Codex). Scroll with ↑ ↓ to check the goal, constraints and progress. Press `e` to edit or `Esc` to cancel.
+3. Press Enter. teri opens a new Codex session in the project directory and asks it to recap progress and next steps, then wait for your confirmation.
 
-For the reverse direction, press `t` on a `CX` session. Use `z` to generate the file alone.
+To go from Codex to Claude, select a `CX` session and press `t`, then Enter. To choose another client or start a fresh session in the same client, press Enter to open the session menu.
 
-### History, titles and coverage
+**Save the handoff pack only** Press `z` in the session list to preview the pack, then Enter to save it without starting a client. You can also run `teri pack <id>` to save the file and print its path. Packs go in `~/.local/share/teri/packs/` by default. Previously generated files stay on disk.
 
-- Handoff leaves the original conversation intact. The sessions have independent histories and share changes in the project directory.
-- For a single cross-client handoff to Codex, teri uses the local `codex app-server` to create a thread, inject the pack as user-level history, try to reuse the original title and launch `codex resume` with that ID. After confirmed injection, a naming timeout still opens the same thread. If direct injection is unavailable, teri falls back to asking Codex to read the file. Older clients may choose their own title.
-- Claude loads the file via `--append-system-prompt-file`. A native title is passed via `--name`, which requires a compatible Claude Code version. In both directions, teri forwards only native titles. If the list displays a first message or summary as a fallback, the receiving client chooses the title. Titles are shortened, flattened and checked for recognizable secrets. To repair an existing title, press Enter and choose Rename, or use `/rename` in the client.
-- The preview and `teri pack` report included, total and shortened user and assistant text segments. Summary, state and pins are separate. Handoffs omit live tool state, attachments, hidden reasoning and client permissions.
-- L1 and L2 label selected user corrections, constraints, assistant decisions and evaluation metrics by source, including those before a compaction. A prior pack injected by teri in Codex is marked as historical material. Shortened dialogue excerpts keep both ends. Up to four short result lines from recognized test or evaluation commands may be included. These extra excerpts use up to 10% of the remaining conversation budget, capped at about 1,200 tokens. Wording and output formats vary, so check the preview.
-- For research, use L1 and press `p` in the reader to pin short messages about dataset splits, metrics and negative results. Each pin holds up to 8,000 bytes. Press `e` to add longer results or a path to the artifacts.
+### Check the contents
 
-### Handoff options
+- teri assembles pins, the latest readable native summary and subsequent conversation excerpts locally. It condenses tool calls and includes selected errors, evaluation results and user corrections. Long messages may keep only the beginning and end. Attachments, live tool state, hidden reasoning and permissions stay with the original client.
+- For a single session, the preview and `teri pack <id>` report included, total and shortened user and assistant text segments. The counts exclude summaries, extra excerpts and pins. The default budget is about 30,000 tokens. When a target is selected, teri budgets 15% of its window (adjustable with `TERI_PACK_PCT`), bounded between 4,000 and 30,000 tokens. Pins can push the pack over this estimate.
+- In the reader, press `p` to pin key details such as dataset splits or metrics. Each pin holds up to 8,000 bytes. Press `e` in the preview to add longer results or the path to an artifact.
 
-When a session has grown too long, or you want to continue in the other product:
+### Original session and title
 
-| Menu item | Result |
-| --- | --- |
-| Compress and continue in Claude / Codex / OpenCode | A new session in another product, which starts from the handoff pack; one entry per other product |
-| Compress and start a new session in the same product | Same product; the new session carries only the compressed context |
-| Pack only | Writes the file without starting a session. You can open it in your pager |
+The original session stays intact. Both clients share project files and keep independent histories. teri tries to reuse the title saved by the original client. If the list shows a first prompt or summary as a fallback, the receiving client chooses the title. To change an existing title, select the session, press Enter and choose Rename.
 
-Each of these opens a preview first. ← → switch between three levels and show tokens before and after; ↑ ↓ scroll; Enter uses it.
-
-| Level | Content | Good for |
-| --- | --- | --- |
-| L1 Trimmed conversation | The native compaction summary (if any) plus the conversation since. One line per tool call, with error excerpts. About 30k tokens | Letting the new session see the conversation as it was |
-| L2 Structured | Goal, last request, todos, files changed, commands run and their results, recent errors, Git state, and the last few turns. No model call. About 12k tokens | The default: fast and cheap |
-| L3 Model summary | `claude -p` or `codex exec` writes a hand-off from the shared compaction prompt. Includes recent turns. The preview only reads the cache. Press Enter on L3 to generate a missing summary | Very long or messy sessions |
-
-Every level puts pinned content first, includes the path of the original session file (the new session can read it for detail) and masks secrets. The new session first sums up the goal, progress and next step, then waits for you to confirm before it changes anything.
-
-Packs are saved in `~/.local/share/teri/packs/`. Each file name has the time, the client, the first eight characters of the session id and the level.
+For a handoff to Codex, teri uses the local `codex app-server` to load the history and starts `codex resume` with the new thread ID. If direct loading is unavailable, teri announces a fallback to a file. Claude reads the pack via `--append-system-prompt-file` and needs `--name` support to reuse a title. OpenCode receives a path to read. The pack body stays out of command-line arguments. Titles and paths may appear in the process list.
 
 ## Context analysis
 
@@ -128,23 +110,17 @@ Project menu → "Compaction policy…". The first row picks the scope: this pro
 
 Project scope writes `.claude/settings.local.json`, `.codex/config.toml`, `.codex/hooks.json` and `opencode.json`; global scope writes each client's user config. Before each write teri copies the file to `<name>.teri-bak-<time>`. It changes only the keys it manages and keeps your other settings and your own hooks. teri leaves OpenCode `.jsonc` files alone.
 
-What the hooks do:
-
-1. Before compaction: archive the session in full and write an L2 checkpoint to the packs folder. Claude also receives the shared compaction prompt and the pinned content as instructions for its summary.
-2. After compaction: put pins, goal, todos and changed files back into context.
+With hooks enabled, teri archives the session and saves a handoff pack as a checkpoint before native compaction. Claude also receives the shared compaction prompt and pinned content. After compaction, the Claude and Codex hooks restore pins and any available goal, to-dos and changed file names.
 
 Each run is logged in `~/.local/share/teri/events.jsonl`. A failing hook never blocks compaction.
 
 The last row, "Edit the shared compaction prompt", opens `~/.local/share/teri/compact-prompt.md` in `$EDITOR`.
 
-## Fork, merge, edit before hand-off
+## Forking, merging and editing
 
-- **Fork**: move to a turn in the reader and press `f`. The new session keeps everything up to that turn; the original is untouched. OpenCode uses its own `session.fork`; at the last turn Claude uses `claude --resume <id> --fork-session` and Codex `codex fork <id>`; mid-way, teri writes a truncated copy with a new id and resumes it natively. CLI: `teri fork <id> --turn N`.
-- **Merge**: mark two or more sessions with Space and press Enter; "Merge the n marked sessions…" is at the top of the menu. Each session's goal, changes, command results and last turns go into one pack, which you can just save or start a new session with. CLI: `teri pack <id> <id>...`.
-- **Edit before hand-off** Press `e` in the pack preview to open the current level in `$VISUAL` or `$EDITOR`. When you save and quit, teri masks recognizable secrets in the pack file and refreshes the preview. Check it and press Enter to send. Removing the original title also disables automatic naming. For empty, missing or subsequently changed files, press `e` to review again.
-- L3 uses a separate cache for each source session, size, modification time, summarizer client, compaction prompt and set of pins. Older cache files remain on disk and will no longer be reused.
-- L1 and L2 use 15% of the target window as a planning limit (`TERI_PACK_PCT`). Pins, state and summaries can exceed this estimate.
-- The pack body stays out of the command line. Titles and paths may appear in the process list. OpenCode receives a path to read.
+- **Fork** Move to a turn in the reader and press `f`. The new session keeps the history through that turn. The original stays intact. You can also run `teri fork <id> --turn N`.
+- **Merge** Mark at least two sessions with Space, press Enter and choose Merge. teri uses the same excerpt rules for each conversation and splits the budget across them. Save the pack or open a new session. Run `teri pack <id> <id>...` to save the combined file directly.
+- **Edit** Press `e` in the handoff preview to open `$VISUAL` or `$EDITOR`. Save and exit. teri masks recognizable secrets and refreshes the preview. Review it and press Enter to confirm. Removing the original title from the source line stops teri from setting the title. If the file is empty, missing or changed again, press `e` to review it again.
 
 ## Subagent sessions
 
@@ -190,7 +166,7 @@ Session menu → 导出… (export):
 - **Markdown, conversation only:** for reading and sharing.
 - **Markdown with tool calls and output:** tool output is folded into `<details>` blocks.
 - **Raw JSONL:** the original format with secrets masked line by line. You can still restore it natively.
-- **Handoff pack:** the same pack as above, for another model or a colleague.
+- **Handoff pack** Export the excerpts as Markdown for another model or a colleague.
 
 Exports go to `~/teri-exports/<project>/` (change it with `TERI_EXPORT_DIR`). When an export finishes, teri shows its path, its size and how many likely secrets it masked.
 
@@ -232,7 +208,7 @@ teri ls                 projects, session counts, sessions to archive, last acti
 teri sessions [dir]     list sessions
 teri archive [--all]    archive sessions with new content (--quiet prints nothing)
 teri ctx <session-id>   context analysis and compaction history (an id prefix is enough)
-teri pack <session-id> [--level 1|2|3]   build a pack and print its path
+teri pack <id>...       save a handoff pack and print its path, merging multiple sessions into one file
 teri slim <session-id>  make a slimmed copy and print the new session file
 teri fork <session-id> [--turn N]   fork
 teri rename <session-id> <title>    rename
@@ -257,6 +233,6 @@ teri --version
 
 **The gauge uses the wrong window.** Claude and OpenCode do not record the window size, so teri infers it from usage (over 200k means 1M). Set it with e.g. `TERI_CLAUDE_WINDOW=200k`.
 
-**Which model writes L3?** The session's own client by default (Claude or Codex for OpenCode sessions). Choose with `TERI_SUMMARIZER=claude|codex`. It runs on your own account and quota.
+**Does building a handoff pack call a model?** Generating a pack uses local records only. The receiving client gets the pack when you confirm a handoff. Generating a project brief separately uses model quota. Set `TERI_SUMMARIZER` to `claude` or `codex` to choose the client for briefs.
 
-**Why is the Codex compaction summary empty?** Recent Codex versions compact on the server and store the summary encrypted, so it cannot be read locally. L1 then falls back to the whole conversation; L2 is unaffected.
+**Why is the Codex compaction summary empty?** Some server-side compactions store encrypted data only. teri starts from the latest readable summary. If none is available, it selects excerpts from the full conversation within the budget.
