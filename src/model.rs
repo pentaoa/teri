@@ -8,7 +8,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------- clients
@@ -71,15 +71,21 @@ impl Client {
         matches!(self, Client::Gemini | Client::Antigravity)
     }
     pub fn installed(self) -> bool {
-        use std::os::unix::fs::PermissionsExt;
-        let bin = self.bin();
-        let executable = |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-        if bin.contains('/') {
-            return executable(Path::new(&bin));
-        }
-        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|dir| executable(&dir.join(&bin))))
+        self.resolve_bin().is_some()
     }
     pub fn bin(self) -> String {
+        let raw = self.raw_bin();
+        #[cfg(windows)]
+        if let Some(p) = self.resolve_bin() {
+            // Returning the resolved `.cmd` / `.exe` / MSIX path lets Command::new
+            // spawn npm shims and Codex Desktop's bundled CLI directly on Windows.
+            if !raw.contains('/') && !raw.contains('\\') {
+                return p.to_string_lossy().into_owned();
+            }
+        }
+        raw
+    }
+    fn raw_bin(self) -> String {
         let (var, def) = match self {
             Client::Claude => ("TERI_CLAUDE_BIN", "claude"),
             Client::Codex => ("TERI_CODEX_BIN", "codex"),
@@ -98,6 +104,67 @@ impl Client {
             })
             .unwrap_or_else(|| def.into())
     }
+    fn resolve_bin(self) -> Option<PathBuf> {
+        #[cfg(unix)]
+        let executable = |p: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
+        #[cfg(not(unix))]
+        let executable = |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file());
+
+        let bin = self.raw_bin();
+        if bin.contains('/') || (cfg!(windows) && bin.contains('\\')) {
+            let p = PathBuf::from(&bin);
+            return executable(&p).then_some(p);
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                #[cfg(windows)]
+                for ext in [".exe", ".cmd", ".bat", ""] {
+                    let cand = dir.join(format!("{bin}{ext}"));
+                    if executable(&cand) {
+                        return Some(cand);
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let cand = dir.join(&bin);
+                    if executable(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        if self == Client::Codex && bin.eq_ignore_ascii_case("codex") {
+            if let Some(p) = find_windows_codex_appx() {
+                return Some(p);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+fn find_windows_codex_appx() -> Option<PathBuf> {
+    let pf = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    let apps = Path::new(&pf).join("WindowsApps");
+    let mut dirs: Vec<PathBuf> = fs::read_dir(apps)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("OpenAI.Codex_"))
+        })
+        .collect();
+    dirs.sort();
+    dirs.into_iter()
+        .rev()
+        .map(|d| d.join(r"app\resources\codex.exe"))
+        .find(|p| p.is_file())
 }
 
 pub fn claude_home() -> PathBuf {
@@ -144,10 +211,20 @@ impl Registry {
         data_dir().join("projects.json")
     }
     pub fn load() -> R<Registry> {
-        Ok(read_json(&Self::path())?.unwrap_or(Registry {
+        let mut reg = read_json(&Self::path())?.unwrap_or(Registry {
             projects: vec![],
             auto_archive: true,
-        }))
+        });
+        // Normalize legacy Windows verbatim prefixes (`\\?\C:\...`) in saved registries.
+        let mut seen = Vec::with_capacity(reg.projects.len());
+        for mut p in reg.projects {
+            p.path = trim_project_path(&clean_path_str(&p.path));
+            if !seen.iter().any(|x: &Project| same_path(&x.path, &p.path)) {
+                seen.push(p);
+            }
+        }
+        reg.projects = seen;
+        Ok(reg)
     }
     pub fn save(&self) -> R<()> {
         mkdir_private(&data_dir()).ctx("create data dir")?;
@@ -163,15 +240,16 @@ impl Registry {
             .map(|(i, _)| i)
     }
     pub fn add(&mut self, dir: &str) -> (usize, bool) {
-        if let Some(i) = self.projects.iter().position(|p| p.path == dir) {
+        let dir = trim_project_path(&clean_path_str(dir));
+        if let Some(i) = self.projects.iter().position(|p| same_path(&p.path, &dir)) {
             return (i, false);
         }
-        let name = Path::new(dir)
+        let name = Path::new(&dir)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| dir.into());
+            .unwrap_or_else(|| dir.clone());
         self.projects.push(Project {
-            path: dir.into(),
+            path: dir.clone(),
             name,
             added: now_ms(),
         });
@@ -181,26 +259,100 @@ impl Registry {
                 .cmp(&b.name.to_lowercase())
                 .then(a.path.cmp(&b.path))
         });
-        (self.projects.iter().position(|p| p.path == dir).unwrap_or(0), true)
+        (
+            self.projects.iter().position(|p| same_path(&p.path, &dir)).unwrap_or(0),
+            true,
+        )
+    }
+}
+
+fn strip_verbatim_ref(s: &str) -> &str {
+    s.strip_prefix(r"\\?\").unwrap_or(s)
+}
+
+fn is_win_like(s: &str) -> bool {
+    cfg!(windows)
+        || s.contains('\\')
+        || (s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':')
+}
+
+fn trim_project_path(s: &str) -> String {
+    if s == "/" {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\') {
+        return s.to_string();
+    }
+    if is_win_like(s) {
+        s.trim_end_matches(['/', '\\']).to_string()
+    } else {
+        s.trim_end_matches('/').to_string()
+    }
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    rel_within(a, b) == Some("")
+}
+
+/// If `path` is equal to or inside `root`, returns the remaining suffix of `path`
+/// (`""` when equal, or starting with `'/'` / `'\\'`).
+pub fn rel_within<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    if root.is_empty() || path.is_empty() {
+        return None;
+    }
+    if root == "/" {
+        return path.starts_with('/').then(|| if path == "/" { "" } else { path });
+    }
+    let win = is_win_like(path) || is_win_like(root);
+    if !win {
+        let root = root.trim_end_matches('/');
+        if path == root {
+            return Some("");
+        }
+        return (path.starts_with(root) && path.as_bytes().get(root.len()) == Some(&b'/')).then(|| &path[root.len()..]);
+    }
+    let p = strip_verbatim_ref(path);
+    let mut r = strip_verbatim_ref(root);
+    r = r.trim_end_matches(['/', '\\']);
+    if r.is_empty() {
+        return None;
+    }
+    let is_sep = |c: char| c == '/' || c == '\\';
+    let mut pi = p.char_indices().peekable();
+    for rc in r.chars() {
+        let (_, pc) = pi.next()?;
+        let eq = if is_sep(rc) {
+            is_sep(pc)
+        } else {
+            rc.eq_ignore_ascii_case(&pc)
+        };
+        if !eq {
+            return None;
+        }
+    }
+    match pi.peek().copied() {
+        None => Some(""),
+        Some((idx, c)) if is_sep(c) => {
+            let rest = &p[idx..];
+            if rest.chars().all(is_sep) {
+                Some("")
+            } else {
+                Some(rest)
+            }
+        }
+        _ => None,
     }
 }
 
 pub fn within(path: &str, root: &str) -> bool {
-    if root == "/" {
-        return path.starts_with('/');
-    }
-    path == root || (path.starts_with(root) && path.as_bytes().get(root.len()) == Some(&b'/'))
+    rel_within(path, root).is_some()
 }
 
 pub fn canon(dir: &str) -> String {
     let p = expand(dir);
-    let p = fs::canonicalize(&p).unwrap_or(p);
-    let s = p.to_string_lossy().into_owned();
-    if s.len() > 1 {
-        s.trim_end_matches('/').to_string()
-    } else {
-        s
-    }
+    let p = canonical_clean(&p).unwrap_or(p);
+    trim_project_path(&clean_path_str(&p.to_string_lossy()))
 }
 
 // ---------------------------------------------------------------- sessions
@@ -922,12 +1074,13 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
             }
             Client::OpenCode | Client::Gemini | Client::Antigravity => {}
             Client::Codex => {
-                let pt = payload_type(l);
-                let t = if (l.contains("\"type\":\"session_meta\"") || l.contains("\"type\": \"session_meta\""))
+                // Only inspect the header prefix; compacted lines can exceed 90 MB.
+                let head = &l[..l.floor_char_boundary(l.len().min(512))];
+                let t = if (head.contains("\"type\":\"session_meta\"") || head.contains("\"type\": \"session_meta\""))
                     && m.id.is_empty()
                 {
                     "session_meta"
-                } else if l.contains("\"type\":\"turn_context\"") || l.contains("\"type\": \"turn_context\"") {
+                } else if head.contains("\"type\":\"turn_context\"") || head.contains("\"type\": \"turn_context\"") {
                     "turn_context"
                 } else {
                     ""
@@ -939,7 +1092,7 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                     let pl = &v["payload"];
                     if t == "session_meta" {
                         m.id = pl["id"].as_str().unwrap_or("").into();
-                        m.cwd = pl["cwd"].as_str().unwrap_or("").into();
+                        m.cwd = clean_path_str(pl["cwd"].as_str().unwrap_or(""));
                         m.branch = pl["git"]["branch"].as_str().map(|s| s.to_string());
                         m.parent = pl["parent_thread_id"]
                             .as_str()
@@ -965,20 +1118,31 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                                     .to_string()
                             });
                         }
-                    } else if let Some(md) = pl["model"].as_str() {
-                        m.model = Some(md.into());
+                    } else {
+                        if m.cwd.is_empty() {
+                            if let Some(cwd) = pl["cwd"].as_str().filter(|s| !s.is_empty()) {
+                                m.cwd = clean_path_str(cwd);
+                            }
+                        }
+                        if let Some(md) = pl["model"].as_str() {
+                            m.model = Some(md.into());
+                        }
                     }
-                    if let Some(ts) = line_ts(l) {
+                    if let Some(ts) = line_ts(head) {
                         bump_ts(&mut m, ts);
                     }
                     continue;
                 }
-                if (l.contains("\"type\":\"compacted\"") || l.contains("\"type\": \"compacted\""))
-                    && top_type(l) == "compacted"
+                if (head.contains("\"type\":\"compacted\"") || head.contains("\"type\": \"compacted\""))
+                    && top_type(head) == "compacted"
                 {
                     m.compactions += 1;
+                    if let Some(ts) = line_ts(head) {
+                        bump_ts(&mut m, ts);
+                    }
                     continue;
                 }
+                let pt = payload_type(head);
                 match pt {
                     "token_count" => {
                         let Ok(v) = serde_json::from_str::<Value>(l) else {
@@ -1027,12 +1191,12 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                     }
                     x if x.ends_with("_call") => {
                         m.tools += 1;
-                        if let Some(ts) = line_ts(l) {
+                        if let Some(ts) = line_ts(head) {
                             bump_ts(&mut m, ts);
                         }
                     }
                     _ => {
-                        if let Some(ts) = line_ts(l) {
+                        if let Some(ts) = line_ts(head) {
                             bump_ts(&mut m, ts);
                         }
                     }
@@ -1085,7 +1249,7 @@ pub struct ArchMeta {
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
-    !matches!(id, "" | "." | "..") && !id.contains(['/', '\0'])
+    !matches!(id, "" | "." | "..") && !id.contains(['/', '\\', ':', '\0'])
 }
 
 pub fn archive_root() -> PathBuf {
@@ -1165,7 +1329,9 @@ fn archive_lock(s: &Session) -> R<fs::File> {
     mkdir_private(&dir).ctx("create archive dir")?;
     let guard = fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
         .open(dir.join(".archive.lock"))
         .ctx("打开归档锁")?;
     guard.lock().ctx("锁定归档")?;
@@ -1188,57 +1354,87 @@ pub fn archive_for_delete(s: &Session) -> R<fs::File> {
     Ok(guard)
 }
 
+fn copy_exact_into(mut r: impl Read, expected: u64, mut on_chunk: impl FnMut(&[u8]) -> R<()>) -> R<()> {
+    let mut buf = vec![0u8; 1 << 18];
+    let mut rem = expected;
+    while rem > 0 {
+        let want = (rem.min(buf.len() as u64)) as usize;
+        let n = r.read(&mut buf[..want]).ctx("read")?;
+        if n == 0 {
+            return Err("归档时会话文件变短，请重新扫描".into());
+        }
+        on_chunk(&buf[..n])?;
+        rem -= n as u64;
+    }
+    Ok(())
+}
+
 fn write_archive(s: &Session) -> R<()> {
     let src = s.path.as_ref().ok_or("没有原生会话")?;
     let dir = archive_root().join(s.client.key());
-    let (data, size, mtime) = if s.client == Client::OpenCode {
-        // size / mtime are the session's own (bytes in the database, time_updated)
-        (crate::opencode::jsonl(&s.meta.id)?, s.size, s.mtime)
+    let tmp = dir.join(format!(".{}.tmp{}", s.meta.id, std::process::id()));
+    let old: Option<ArchMeta> = read_json(&archive_meta_file(s.client, &s.meta.id)).ok().flatten();
+    let dst = archive_file(s.client, &s.meta.id);
+    let mut hasher = Sha256::new();
+    let mut rewritten = false;
+
+    let (size, mtime, sha, gz_size) = if s.client == Client::OpenCode {
+        let data = crate::opencode::jsonl(&s.meta.id)?;
+        hasher.update(&data);
+        let sha = hex(&hasher.finalize());
+        let out = fs::File::create(&tmp).ctx("create temp")?;
+        let mut enc = GzEncoder::new(io::BufWriter::new(out), flate2::Compression::new(6));
+        enc.write_all(&data).ctx("compress")?;
+        let w = enc.finish().ctx("compress")?;
+        let file = w.into_inner().map_err(|e| e.to_string())?;
+        file.sync_all().ctx("fsync")?;
+        let gz_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        (s.size, s.mtime, sha, gz_size)
     } else {
         let mut f = fs::File::open(src).ctx(format!("open {}", src.display()))?;
         let md = f.metadata().ctx("stat")?;
         let (size, mtime) = (md.len(), mtime_ms(&md));
-        // Snapshot exactly `size` bytes; a writer may still be appending.
-        let mut data = Vec::with_capacity(size as usize);
-        (&mut f).take(size).read_to_end(&mut data).ctx("read")?;
-        if data.len() as u64 != size {
-            return Err("归档时会话文件变短，请重新扫描".into());
-        }
-        (data, size, mtime)
-    };
-    let tmp = dir.join(format!(".{}.tmp{}", s.meta.id, std::process::id()));
-    let old: Option<ArchMeta> = read_json(&archive_meta_file(s.client, &s.meta.id)).ok().flatten();
-    let dst = archive_file(s.client, &s.meta.id);
-    // Append-only logs that only grew: compress just the new tail as another gzip member.
-    let mut hasher = Sha256::new();
-    let mut from = 0usize;
-    let mut rewritten = false;
-    if let Some(o) = &old {
-        let n = o.size as usize;
-        if s.client != Client::OpenCode && n > 0 && n <= data.len() && dst.exists() {
-            hasher.update(&data[..n]);
-            if hex(&hasher.clone().finalize()) == o.sha256 && fs::copy(&dst, &tmp).is_ok() {
-                from = n;
-            } else {
-                rewritten = true;
-                hasher = Sha256::new();
+        // Append-only logs that only grew: stream-hash the prefix and compress only the new tail.
+        let mut from = 0u64;
+        if let Some(o) = &old {
+            if o.size > 0 && o.size <= size && dst.exists() {
+                copy_exact_into(&mut f, o.size, |chunk| {
+                    hasher.update(chunk);
+                    Ok(())
+                })?;
+                if hex(&hasher.clone().finalize()) == o.sha256 && fs::copy(&dst, &tmp).is_ok() {
+                    from = o.size;
+                } else {
+                    rewritten = true;
+                    hasher = Sha256::new();
+                    f.seek(SeekFrom::Start(0)).ctx("seek")?;
+                }
             }
         }
-    }
-    hasher.update(&data[from..]);
-    let sha = hex(&hasher.finalize());
-    let gz_size = {
-        let out = if from > 0 {
-            fs::OpenOptions::new().append(true).open(&tmp).ctx("open temp")?
-        } else {
-            fs::File::create(&tmp).ctx("create temp")?
+        let gz_res = (|| -> R<u64> {
+            let out = if from > 0 {
+                fs::OpenOptions::new().append(true).open(&tmp).ctx("open temp")?
+            } else {
+                fs::File::create(&tmp).ctx("create temp")?
+            };
+            let mut enc = GzEncoder::new(io::BufWriter::new(out), flate2::Compression::new(6));
+            copy_exact_into(&mut f, size - from, |chunk| {
+                hasher.update(chunk);
+                enc.write_all(chunk).ctx("compress")
+            })?;
+            let w = enc.finish().ctx("compress")?;
+            let file = w.into_inner().map_err(|e| e.to_string())?;
+            file.sync_all().ctx("fsync")?;
+            Ok(file.metadata().map(|m| m.len()).unwrap_or(0))
+        })();
+        let gz_size = match gz_res {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
         };
-        let mut enc = GzEncoder::new(io::BufWriter::new(out), flate2::Compression::new(6));
-        enc.write_all(&data[from..]).ctx("compress")?;
-        let w = enc.finish().ctx("compress")?;
-        let file = w.into_inner().map_err(|e| e.to_string())?;
-        file.sync_all().ctx("fsync")?;
-        file.metadata().map(|m| m.len()).unwrap_or(0)
+        (size, mtime, hex(&hasher.finalize()), gz_size)
     };
     // A shrunken or rewritten source must not silently replace the old archive.
     if let Some(old) = &old {
@@ -1254,14 +1450,17 @@ fn write_archive(s: &Session) -> R<()> {
     }
     fs::rename(&tmp, &dst).ctx("rename")?;
     let mut meta = s.meta.clone();
-    if s.client != Client::OpenCode && data.len() as u64 != s.size {
+    if s.client != Client::OpenCode && size != s.size {
         // re-derive stats for the exact bytes archived
-        if let Ok(m) = read_meta_from(s.client, src, &data[..], &HashMap::new()) {
-            let title = meta.title.clone();
-            let named = meta.named;
-            meta = m;
-            meta.title = title;
-            meta.named = named;
+        if let Ok(f) = fs::File::open(src) {
+            let r = BufReader::with_capacity(1 << 16, f.take(size));
+            if let Ok(m) = read_meta_from(s.client, src, r, &HashMap::new()) {
+                let title = meta.title.clone();
+                let named = meta.named;
+                meta = m;
+                meta.title = title;
+                meta.named = named;
+            }
         }
     }
     let a = ArchMeta {
@@ -1275,6 +1474,7 @@ fn write_archive(s: &Session) -> R<()> {
         meta,
     };
     write_json(&archive_meta_file(s.client, &s.meta.id), &a)?;
+    #[cfg(unix)]
     if let Ok(d) = fs::File::open(&dir) {
         let _ = d.sync_all();
     }
@@ -1461,6 +1661,16 @@ mod tests {
         assert!(within("/a/b", "/a"));
         assert!(within("/a", "/a"));
         assert!(!within("/ab", "/a"));
+        assert_eq!(
+            rel_within(
+                r"\\?\C:\Users\alice\Documents\Codex\app\cli",
+                r"C:\Users\alice\Documents\Codex"
+            ),
+            Some(r"\app\cli")
+        );
+        assert_eq!(rel_within(r"c:/Users/alice/demo", r"\\?\C:\Users\alice"), Some("/demo"));
+        assert_eq!(rel_within(r"C:\Users\alice", r"\\?\C:\Users\alice\"), Some(""));
+        assert!(!within(r"C:\Users\alice2", r"C:\Users\alice"));
     }
     #[test]
     fn claude_dir() {

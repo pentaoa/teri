@@ -1167,10 +1167,7 @@ impl App {
             }
             Act::OpenPath(p) => {
                 self.modals.clear();
-                let viewer = std::env::var("PAGER").unwrap_or_else(|_| "less".into());
-                let mut c = Command::new(viewer);
-                c.arg(&p);
-                self.run_cmd(c, String::new());
+                self.run_cmd(open_file_cmd(&p, false), String::new());
             }
             Act::Resume => {
                 let Some(s) = sess else { return };
@@ -1484,15 +1481,10 @@ impl App {
             }
             Act::EditPrompt => {
                 let _ = pack::prompt();
-                let ed = std::env::var("VISUAL")
-                    .or_else(|_| std::env::var("EDITOR"))
-                    .unwrap_or_else(|_| "vi".into());
-                let mut c = Command::new("sh");
-                c.arg("-c")
-                    .arg(format!("{ed} \"$1\""))
-                    .arg("sh")
-                    .arg(pack::prompt_path());
-                self.run_cmd(c, String::new());
+                self.run_cmd(
+                    open_file_cmd(&pack::prompt_path().display().to_string(), true),
+                    String::new(),
+                );
             }
             Act::ExportMenu => {
                 let Some(s) = sess else { return };
@@ -1728,12 +1720,7 @@ impl App {
             _ => return self.say("交接包尚未生成", false),
         };
         pv.edited = Some(path.clone());
-        let ed = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .unwrap_or_else(|_| "vi".into());
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(format!("{ed} \"$1\"")).arg("sh").arg(&path);
-        self.run_cmd(c, String::new());
+        self.run_cmd(open_file_cmd(&path.display().to_string(), true), String::new());
     }
 
     fn pack_enter(&mut self) {
@@ -3274,13 +3261,56 @@ fn draw_policy(f: &mut Frame, pv: &PolicyView, area: Rect) {
     f.render_widget(Paragraph::new(out), inner);
 }
 
+fn open_file_cmd(path: &str, edit: bool) -> Command {
+    let var = if edit {
+        std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR"))
+    } else {
+        std::env::var("PAGER")
+    };
+    #[cfg(windows)]
+    {
+        match var.ok().filter(|s| !s.trim().is_empty()) {
+            Some(prog) if prog.contains(' ') => {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg(format!("{prog} \"{path}\""));
+                c
+            }
+            Some(prog) => {
+                let mut c = Command::new(prog);
+                c.arg(path);
+                c
+            }
+            None => {
+                let mut c = Command::new("notepad");
+                c.arg(path);
+                c
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if edit {
+            let ed = var.unwrap_or_else(|_| "vi".into());
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(format!("{ed} \"$1\"")).arg("sh").arg(path);
+            c
+        } else {
+            let viewer = var.unwrap_or_else(|_| "less".into());
+            let mut c = Command::new(viewer);
+            c.arg(path);
+            c
+        }
+    }
+}
+
 fn tilde(p: &str) -> String {
     let h = home().to_string_lossy().into_owned();
-    if within(p, &h) && h != "/" {
-        format!("~{}", &p[h.len()..])
-    } else {
-        p.to_string()
+    if h != "/" {
+        if let Some(rest) = rel_within(p, &h) {
+            return format!("~{rest}");
+        }
     }
+    clean_path_str(p)
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {

@@ -11,6 +11,7 @@ use crate::model::*;
 use crate::util::*;
 use serde_json::{json, Map, Value};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -120,6 +121,7 @@ pub fn save(p: &Path, data: &[u8]) -> R<()> {
     if old.as_deref() == Some(data) {
         return Ok(());
     }
+    #[cfg(unix)]
     let mode = fs::metadata(p).map(|m| m.permissions().mode() & 0o7777).ok();
     if let Some(o) = &old {
         let bak = p.with_file_name(format!(
@@ -130,11 +132,13 @@ pub fn save(p: &Path, data: &[u8]) -> R<()> {
             compact_stamp(now_ms())
         ));
         fs::write(&bak, o).ctx(format!("备份 {}", p.display()))?;
+        #[cfg(unix)]
         if let Some(m) = mode {
             let _ = fs::set_permissions(&bak, fs::Permissions::from_mode(m));
         }
     }
     atomic_write(p, data).ctx(format!("写入 {}", p.display()))?;
+    #[cfg(unix)]
     let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode.unwrap_or(0o644)));
     Ok(())
 }
@@ -150,13 +154,20 @@ fn save_obj(p: &Path, m: Map<String, Value>) -> R<()> {
 fn exe() -> String {
     std::env::current_exe()
         .ok()
-        .and_then(|p| fs::canonicalize(p).ok())
+        .and_then(|p| canonical_clean(&p).ok())
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "teri".into())
 }
 
 fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 /// The command line a hook runs: this very binary.

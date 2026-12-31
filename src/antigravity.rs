@@ -51,19 +51,34 @@ fn safe_id(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+fn is_abs_workspace(p: &str) -> bool {
+    let b = p.as_bytes();
+    let win_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\');
+    Path::new(p).is_absolute() || win_drive || (p.starts_with('/') && !p.starts_with("//"))
+}
+
 fn workspace(uri: &str) -> Option<String> {
-    let path = if let Some(uri) = uri.strip_prefix("file://") {
+    let mut path = if let Some(uri) = uri.strip_prefix("file://") {
         // URI path segments do not use '+' for spaces.
         urldec(&uri.replace('+', "%2B"))
     } else {
         uri.to_owned()
     };
-    let path = if let Some(relative) = path.strip_prefix("~/") {
+    // `file:///C:/dir` decodes to `/C:/dir`; strip the leading slash before a drive letter.
+    let b = path.as_bytes();
+    if b.len() >= 4 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && matches!(b[3], b'/' | b'\\') {
+        path.remove(0);
+        #[cfg(windows)]
+        {
+            path = path.replace('/', r"\");
+        }
+    }
+    let path = if let Some(relative) = path.strip_prefix("~/").or_else(|| path.strip_prefix(r"~\")) {
         home().join(relative).to_string_lossy().into_owned()
     } else {
-        path
+        clean_path_str(&path)
     };
-    (Path::new(&path).is_absolute() && !path.contains('\0')).then_some(path)
+    (is_abs_workspace(&path) && !path.contains('\0')).then_some(path)
 }
 
 fn workspace_list(s: &str) -> Option<String> {
@@ -239,15 +254,17 @@ impl Index {
         let db = if path.with_extension("db-wal").is_file() && path.with_extension("db-shm").is_file() {
             Connection::open_with_flags(&path, flags)?
         } else {
-            let absolute = path
-                .canonicalize()
-                .map_err(|_| rusqlite::Error::InvalidPath(path.clone()))?;
-            let file = absolute
+            let absolute = canonical_clean(&path).map_err(|_| rusqlite::Error::InvalidPath(path.clone()))?;
+            let mut file = absolute
                 .to_str()
                 .ok_or_else(|| rusqlite::Error::InvalidPath(path.clone()))?
+                .replace('\\', "/")
                 .replace('%', "%25")
                 .replace('?', "%3F")
                 .replace('#', "%23");
+            if !file.starts_with('/') {
+                file.insert(0, '/');
+            }
             Connection::open_with_flags(format!("file:{file}?immutable=1"), flags | OpenFlags::SQLITE_OPEN_URI)?
         };
         db.busy_timeout(std::time::Duration::ZERO)?;
@@ -530,6 +547,8 @@ mod tests {
     #[test]
     fn workspace_and_time_normalization() {
         assert_eq!(workspace("file:///tmp/A+B%20C").as_deref(), Some("/tmp/A+B C"));
+        let win = workspace("file:///C:/Users/alice/My%20Proj").unwrap();
+        assert!(win == r"C:\Users\alice\My Proj" || win == "C:/Users/alice/My Proj");
         assert_eq!(workspace("https://example.org/not-a-workspace"), None);
         assert_eq!(
             timestamp(&json!("2026-12-08 11:05:21.054860331+00:00")),

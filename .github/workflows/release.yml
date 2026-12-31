@@ -21,6 +21,8 @@ jobs:
             target: x86_64-apple-darwin
           - runner: macos-15
             target: aarch64-apple-darwin
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -36,23 +38,38 @@ jobs:
           sudo apt-get install -y musl-tools
           echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
       - name: Test and build
+        shell: bash
         run: |
           rustup toolchain install stable --profile minimal --target "$TARGET"
           cargo +stable test --locked --all-targets --target "$TARGET"
           cargo +stable build --locked --release --target "$TARGET"
       - name: Check version and package
+        shell: bash
         run: |
-          bin="target/$TARGET/release/teri"
-          test "$("$bin" --version)" = "teri ${GITHUB_REF_NAME#v}"
+          ext=""
+          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
+          bin="target/$TARGET/release/teri$ext"
+          ver="$("$bin" --version | tr -d '\r')"
+          test "$ver" = "teri ${GITHUB_REF_NAME#v}"
           dist="teri-$GITHUB_REF_NAME-$TARGET"
           mkdir "$dist"
           cp "$bin" README.md README.en.md CHANGELOG.md LICENSE "$dist/"
           cp -R docs assets "$dist/"
-          tar -czf "$dist.tar.gz" "$dist"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            if command -v 7z >/dev/null 2>&1; then
+              7z a -tzip "$dist.zip" "$dist"
+            else
+              powershell.exe -NoProfile -Command "Compress-Archive -Path '$dist' -DestinationPath '$dist.zip'"
+            fi
+          else
+            tar -czf "$dist.tar.gz" "$dist"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: teri-${{ matrix.target }}
-          path: teri-*.tar.gz
+          path: |
+            teri-*.tar.gz
+            teri-*.zip
           if-no-files-found: error
 
   publish:
@@ -69,7 +86,7 @@ jobs:
           pattern: teri-*
           path: packages
           merge-multiple: true
-      - name: Publish all four packages together
+      - name: Publish all release packages together
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -77,8 +94,9 @@ jobs:
           for target in {x86_64,aarch64}-{unknown-linux-musl,apple-darwin}; do
             test -s "teri-$GITHUB_REF_NAME-$target.tar.gz"
           done
-          sha256sum *.tar.gz > SHA256SUMS
-          awk -v tag="$GITHUB_REF_NAME" '/^## / { if (found) exit; found = ($2 == tag); next } found' ../CHANGELOG.md > notes.md
+          test -s "teri-$GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip"
+          sha256sum *.tar.gz *.zip > SHA256SUMS
+          awk -v tag="$GITHUB_REF_NAME" '{ sub(/\r$/, "") } /^## / { if (found) exit; found = ($2 == tag); next } found' ../CHANGELOG.md > notes.md
           test -s notes.md
-          gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS \
+          gh release create "$GITHUB_REF_NAME" *.tar.gz *.zip SHA256SUMS \
             --verify-tag --title "teri $GITHUB_REF_NAME" --notes-file notes.md

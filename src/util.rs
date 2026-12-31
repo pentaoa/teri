@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::fmt::Display;
 use std::fs;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -152,13 +153,42 @@ pub fn iso_utc(ms: i64) -> String {
 /// Offset of the system local time zone, in milliseconds.
 pub fn tz_offset_ms() -> i64 {
     static OFF: OnceLock<i64> = OnceLock::new();
-    *OFF.get_or_init(|| unsafe {
-        let t = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            0
-        } else {
-            tm.tm_gmtoff as i64 * 1000
+    *OFF.get_or_init(|| {
+        #[cfg(unix)]
+        unsafe {
+            let t = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&t, &mut tm).is_null() {
+                0
+            } else {
+                tm.tm_gmtoff as i64 * 1000
+            }
+        }
+        #[cfg(windows)]
+        unsafe {
+            let t = libc::time(std::ptr::null_mut());
+            let mut local_tm: libc::tm = std::mem::zeroed();
+            let mut utc_tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_s(&mut local_tm, &t) != 0 || libc::gmtime_s(&mut utc_tm, &t) != 0 {
+                return 0;
+            }
+            let local_sec = days_from_civil(
+                local_tm.tm_year as i64 + 1900,
+                local_tm.tm_mon as i64 + 1,
+                local_tm.tm_mday as i64,
+            ) * 86400
+                + local_tm.tm_hour as i64 * 3600
+                + local_tm.tm_min as i64 * 60
+                + local_tm.tm_sec as i64;
+            let utc_sec = days_from_civil(
+                utc_tm.tm_year as i64 + 1900,
+                utc_tm.tm_mon as i64 + 1,
+                utc_tm.tm_mday as i64,
+            ) * 86400
+                + utc_tm.tm_hour as i64 * 3600
+                + utc_tm.tm_min as i64 * 60
+                + utc_tm.tm_sec as i64;
+            (local_sec - utc_sec) * 1000
         }
     })
 }
@@ -328,11 +358,25 @@ pub fn sha256_file(path: &Path) -> io::Result<(String, u64)> {
 pub fn rand_hex(n: usize) -> String {
     let mut b = vec![0u8; n];
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
-    } else {
-        let t = now_ms() as u64 ^ (std::process::id() as u64) << 32;
-        for (i, x) in b.iter_mut().enumerate() {
-            *x = (t >> ((i % 8) * 8)) as u8;
+        if f.read_exact(&mut b).is_ok() {
+            return hex(&b);
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut i = 0;
+    while i < b.len() {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(now_ms() as u64);
+        h.write_u32(std::process::id());
+        h.write_u64(SEQ.fetch_add(1, Ordering::Relaxed));
+        for byte in h.finish().to_le_bytes() {
+            if i < b.len() {
+                b[i] = byte;
+                i += 1;
+            }
         }
     }
     hex(&b)
@@ -340,8 +384,32 @@ pub fn rand_hex(n: usize) -> String {
 
 // ---------------------------------------------------------------- files
 
+/// Strip Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\...` -> `\\...`).
+pub fn clean_path_str(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+pub fn canonical_clean(p: &Path) -> io::Result<PathBuf> {
+    let c = fs::canonicalize(p)?;
+    #[cfg(windows)]
+    {
+        Ok(PathBuf::from(clean_path_str(&c.to_string_lossy())))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(c)
+    }
+}
+
 pub fn home() -> PathBuf {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -349,42 +417,67 @@ pub fn home() -> PathBuf {
 pub fn expand(p: &str) -> PathBuf {
     if p == "~" {
         home()
-    } else if let Some(rest) = p.strip_prefix("~/") {
+    } else if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix(r"~\")) {
         home().join(rest)
     } else {
         PathBuf::from(p)
     }
 }
 
-/// Write via temp file + fsync + rename + directory fsync (mode 0600).
-pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+/// Stream via temp file + fsync + rename (+ directory fsync on Unix, mode 0600).
+pub fn atomic_write_stream(
+    path: &Path,
+    write_fn: impl FnOnce(&mut io::BufWriter<fs::File>) -> io::Result<()>,
+) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.tmp{}", std::process::id()));
-    {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(data)?;
+    let tmp = dir.join(format!(".{name}.tmp{}.{}", std::process::id(), rand_hex(4)));
+    let res = (|| -> io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let f = opts.open(&tmp)?;
+        let mut w = io::BufWriter::with_capacity(1 << 18, f);
+        write_fn(&mut w)?;
+        w.flush()?;
+        let f = w.into_inner().map_err(|e| e.into_error())?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(unix)]
     if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
     }
     Ok(())
 }
 
+/// Write via temp file + fsync + rename + directory fsync (mode 0600).
+pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_stream(path, |w| w.write_all(data))
+}
+
 pub fn mkdir_private(p: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(p)
+    let mut db = fs::DirBuilder::new();
+    db.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        db.mode(0o700);
+    }
+    db.create(p)
 }
 
 pub fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> R<Option<T>> {

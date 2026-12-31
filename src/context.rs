@@ -93,6 +93,12 @@ pub struct Doc {
     pub usage: Option<Usage>,
     /// largest context seen in the session
     pub max_ctx: u64,
+    /// items still retained inside the latest Codex `compacted` snapshot's `replacement_history`
+    pub retained: Vec<Ev>,
+    /// (block count, raw bytes) of inline media retained inside the latest `compacted` snapshot
+    pub retained_media: (usize, u64),
+    /// (block count, raw bytes) of inline media in post-compaction live events
+    pub live_media: (usize, u64),
 }
 
 /// Context window for a session. Codex records it; for the others it is inferred:
@@ -129,11 +135,30 @@ pub fn load(s: &Session) -> R<Doc> {
     from_reader(s.client, s.reader()?)
 }
 
-pub fn from_reader(c: Client, r: Box<dyn BufRead>) -> R<Doc> {
+pub fn from_reader(c: Client, mut r: Box<dyn BufRead>) -> R<Doc> {
     let mut d = Doc::default();
     let mut pending = Vec::new();
-    for l in r.split(b'\n').map_while(Result::ok) {
+    let mut last_codex_compacted: Option<Vec<u8>> = None;
+    let mut l = Vec::with_capacity(1 << 16);
+    loop {
+        l.clear();
+        if r.read_until(b'\n', &mut l).ctx("read")? == 0 {
+            break;
+        }
+        while matches!(l.last(), Some(b'\n' | b'\r')) {
+            l.pop();
+        }
         if l.is_empty() {
+            continue;
+        }
+        // Codex sessions with many remote compactions can repeat 40-100 MB
+        // `replacement_history` snapshots dozens of times. Extract header/tail
+        // metadata cheaply for all of them and parse `replacement_history` only
+        // for the final active snapshot.
+        if c == Client::Codex && l.len() > 256 * 1024 && is_codex_compacted_bytes(&l) {
+            d.evs.push(fast_codex_compacted_ev(&l));
+            last_codex_compacted = Some(std::mem::take(&mut l));
+            d.live_media = (0, 0);
             continue;
         }
         let Ok(v) = serde_json::from_slice::<Value>(&l) else {
@@ -141,7 +166,13 @@ pub fn from_reader(c: Client, r: Box<dyn BufRead>) -> R<Doc> {
         };
         match c {
             Client::Claude => claude_line(&v, &mut d),
-            Client::Codex => codex_line(&v, &mut d),
+            Client::Codex => {
+                if v["type"] == "compacted" {
+                    last_codex_compacted = Some(l.clone());
+                    d.live_media = (0, 0);
+                }
+                codex_line(&v, &mut d);
+            }
             Client::OpenCode | Client::Gemini => opencode_line(&v, &mut d),
             Client::Antigravity => {
                 if matches!(v["type"].as_str(), Some("PLANNER_RESPONSE" | "USER_INPUT")) {
@@ -160,6 +191,11 @@ pub fn from_reader(c: Client, r: Box<dyn BufRead>) -> R<Doc> {
                     opencode_line(&event, &mut d);
                 }
             }
+        }
+    }
+    if let Some(raw) = last_codex_compacted {
+        if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+            populate_codex_retained(&v, &mut d);
         }
     }
     Ok(d)
@@ -353,6 +389,179 @@ fn codex_output(p: &Value) -> (String, bool) {
     (text, err)
 }
 
+fn is_media_block_type(t: &str) -> bool {
+    matches!(
+        t,
+        "image" | "input_image" | "audio" | "input_audio" | "document" | "input_file"
+    )
+}
+
+/// Count inline multimodal blocks (`input_image`, `input_audio`, …) in a JSON value:
+/// returns `(block_count, serialized_bytes, estimated_tokens)`.
+pub(crate) fn media_stats(v: &Value) -> (usize, u64, u64) {
+    let Some(arr) = v.as_array() else {
+        return (0, 0, 0);
+    };
+    let (mut n, mut bytes, mut toks) = (0usize, 0u64, 0u64);
+    for b in arr {
+        let ty = b["type"].as_str().unwrap_or("");
+        if is_media_block_type(ty) {
+            let sz = b
+                .get("image_url")
+                .or_else(|| b.get("audio_url"))
+                .or_else(|| b.get("data"))
+                .and_then(|u| u.as_str().map(|s| s.len()).or_else(|| Some(u.to_string().len())))
+                .unwrap_or_else(|| b.to_string().len()) as u64;
+            n += 1;
+            bytes += sz;
+            toks += if ty.contains("audio") {
+                (sz / 2_000).clamp(1_200, 8_000)
+            } else {
+                1_600
+            };
+        }
+    }
+    (n, bytes, toks)
+}
+
+fn is_codex_compacted_bytes(l: &[u8]) -> bool {
+    let head = std::str::from_utf8(&l[..l.len().min(512)]).unwrap_or("");
+    head.contains("\"type\":\"compacted\"") || head.contains("\"type\": \"compacted\"")
+}
+
+fn codex_pre_tokens(u: &Value) -> Option<u64> {
+    u["usage"]["total_tokens"]
+        .as_u64()
+        .or_else(|| u["usage"]["input_tokens"].as_u64())
+        .or_else(|| u["total_tokens"].as_u64())
+        .or_else(|| u["input_tokens"].as_u64())
+}
+
+fn fast_codex_compacted_ev(l: &[u8]) -> Ev {
+    let head = String::from_utf8_lossy(&l[..l.len().min(4096)]);
+    let ts = head
+        .find("\"timestamp\":\"")
+        .map(|i| &head[i + 13..])
+        .and_then(|r| parse_ts(&r[..r.find('"')?]));
+    let msg = head
+        .find("\"message\":\"")
+        .map(|i| &head[i + 11..])
+        .and_then(|r| {
+            let end = r.find('"')?;
+            serde_json::from_str::<String>(&format!("\"{}\"", &r[..end])).ok()
+        })
+        .unwrap_or_default();
+    let tail_start = l.len().saturating_sub(4096);
+    let tail = String::from_utf8_lossy(&l[tail_start..]);
+    let pre = tail.find("\"latest_token_usage_record\":").and_then(|i| {
+        let rest = &tail[i + 28..];
+        let mut de = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        de.next().and_then(Result::ok).and_then(|v| codex_pre_tokens(&v))
+    });
+    let mut e = ev(K::Compaction, msg, ts);
+    e.name = "auto".into();
+    e.pre_tokens = pre;
+    e
+}
+
+fn populate_codex_retained(v: &Value, d: &mut Doc) {
+    let ts = v["timestamp"].as_str().and_then(parse_ts);
+    let Some(rh) = v["payload"]["replacement_history"].as_array() else {
+        return;
+    };
+    let mut media_blocks = 0usize;
+    let mut media_bytes = 0u64;
+    for item in rh {
+        let pt = item["type"].as_str().unwrap_or("");
+        match pt {
+            "compaction" => {
+                let enc = item["encrypted_content"]
+                    .as_str()
+                    .map_or(0, |s| s.len() as u64 * 3 / 16);
+                let mut e = ev(K::Compaction, "（Codex 远端加密压缩摘要）".into(), ts);
+                e.tokens = e.tokens.max(enc);
+                d.retained.push(e);
+            }
+            "message" => {
+                let role = item["role"].as_str().unwrap_or("assistant");
+                let t = block_text(&item["content"]);
+                let k = match role {
+                    "user" if t.starts_with(crate::codex_handoff::HISTORY_PREFIX) => K::History,
+                    "user" if !is_context_text(&t) => K::User,
+                    "assistant" => K::Assistant,
+                    _ => K::Context,
+                };
+                if !t.trim().is_empty() {
+                    d.retained.push(ev(k, t, ts));
+                }
+                let (mc, mb, mt) = media_stats(&item["content"]);
+                if mc > 0 {
+                    if mb > 8 * 1024 {
+                        media_blocks += mc;
+                        media_bytes += mb;
+                    }
+                    let mut ie = ev(
+                        K::Image,
+                        format!("[压缩快照保留 {mc} 个图片/音频附件，{}]", human_size(mb)),
+                        ts,
+                    );
+                    ie.tokens = mt;
+                    d.retained.push(ie);
+                }
+            }
+            "reasoning" => {
+                let t = block_text(&item["summary"]);
+                let mut e = ev(K::Reasoning, t, ts);
+                e.tokens = e.tokens.max(
+                    item["encrypted_content"]
+                        .as_str()
+                        .map_or(0, |s| s.len() as u64 * 3 / 16),
+                );
+                d.retained.push(e);
+            }
+            x if x.ends_with("_output") => {
+                let (mut t, failed) = codex_output(item);
+                let (mc, mb, mt) = media_stats(&item["output"]);
+                if mc > 0 {
+                    if mb > 8 * 1024 {
+                        media_blocks += mc;
+                        media_bytes += mb;
+                    }
+                    let tag = format!("[含 {mc} 段音频/图片，{}] ", human_size(mb));
+                    t = format!("{tag}{t}");
+                }
+                let mut e = ev(K::Result, t, ts);
+                e.tokens += mt;
+                e.id = item["call_id"].as_str().unwrap_or("").to_string();
+                e.err = failed;
+                d.retained.push(e);
+            }
+            x if x.ends_with("_call") => {
+                let raw = item
+                    .get("arguments")
+                    .or_else(|| item.get("input"))
+                    .or_else(|| item.get("action"));
+                let input = match raw {
+                    Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::String(s.clone())),
+                    Some(x) => x.clone(),
+                    None => Value::Null,
+                };
+                let text = match &input {
+                    Value::String(s) => s.clone(),
+                    x => x.to_string(),
+                };
+                let mut e = ev(K::Call, text, ts);
+                e.name = item["name"].as_str().unwrap_or(x).to_string();
+                e.id = item["call_id"].as_str().unwrap_or("").to_string();
+                e.input = input;
+                d.retained.push(e);
+            }
+            _ => {}
+        }
+    }
+    d.retained_media = (media_blocks, media_bytes);
+}
+
 fn codex_line(v: &Value, d: &mut Doc) {
     let ts = v["timestamp"].as_str().and_then(parse_ts);
     let p = &v["payload"];
@@ -374,6 +583,16 @@ fn codex_line(v: &Value, d: &mut Doc) {
                     e.text.drain(..crate::codex_handoff::HISTORY_PREFIX.len());
                 }
                 d.evs.push(e);
+                let (mc, mb, mt) = media_stats(&p["content"]);
+                if mc > 0 {
+                    if mb > 8 * 1024 {
+                        d.live_media.0 += mc;
+                        d.live_media.1 += mb;
+                    }
+                    let mut ie = ev(K::Image, format!("[{mc} 个图片/音频附件，{}]", human_size(mb)), ts);
+                    ie.tokens = mt;
+                    d.evs.push(ie);
+                }
             }
             "reasoning" => {
                 let t = block_text(&p["summary"]);
@@ -384,8 +603,17 @@ fn codex_line(v: &Value, d: &mut Doc) {
                 d.evs.push(e);
             }
             x if x.ends_with("_output") => {
-                let (t, failed) = codex_output(p);
+                let (mut t, failed) = codex_output(p);
+                let (mc, mb, mt) = media_stats(&p["output"]);
+                if mc > 0 && mb > 8 * 1024 {
+                    d.live_media.0 += mc;
+                    d.live_media.1 += mb;
+                    if t.len() < 200 {
+                        t = format!("[含 {mc} 段音频/图片，{}] {t}", human_size(mb));
+                    }
+                }
                 let mut e = ev(K::Result, t, ts);
+                e.tokens += mt;
                 e.id = p["call_id"].as_str().unwrap_or("").to_string();
                 e.err = failed;
                 d.evs.push(e);
@@ -418,9 +646,7 @@ fn codex_line(v: &Value, d: &mut Doc) {
             let text = p["message"].as_str().unwrap_or("").to_string();
             let mut e = ev(K::Compaction, text, ts);
             e.name = "auto".into();
-            e.pre_tokens = p["latest_token_usage_record"]["total_tokens"]
-                .as_u64()
-                .or_else(|| p["latest_token_usage_record"]["input_tokens"].as_u64());
+            e.pre_tokens = codex_pre_tokens(&p["latest_token_usage_record"]);
             d.evs.push(e);
         }
         "event_msg" if pt == "token_count" => {
@@ -530,10 +756,27 @@ impl Doc {
     pub fn tool_names(&self) -> HashMap<String, String> {
         self.evs
             .iter()
+            .chain(self.retained.iter())
             .filter(|e| e.k == K::Call && !e.id.is_empty())
             .map(|e| (e.id.clone(), e.name.clone()))
             .collect()
     }
+    fn live_events(&self) -> impl Iterator<Item = &Ev> {
+        let start = self.live_start();
+        let post = if start > 0 && !self.retained.is_empty() {
+            &self.evs[start + 1..]
+        } else {
+            &self.evs[start..]
+        };
+        self.retained.iter().chain(post.iter())
+    }
+}
+
+pub struct TopEv {
+    pub tokens: u64,
+    pub ts: Option<i64>,
+    pub what: String,
+    pub preview: String,
 }
 
 pub struct Breakdown {
@@ -541,8 +784,8 @@ pub struct Breakdown {
     pub cats: Vec<(String, u64)>,
     /// tool outputs by tool name
     pub tools: Vec<(String, u64, usize)>,
-    /// biggest single events: (index into evs, tokens)
-    pub top: Vec<(usize, u64)>,
+    /// biggest single events in the active context
+    pub top: Vec<TopEv>,
     pub est_total: u64,
     /// measured context size, when known
     pub actual: Option<u64>,
@@ -561,12 +804,11 @@ impl Breakdown {
 }
 
 pub fn breakdown(c: Client, d: &Doc) -> Breakdown {
-    let start = d.live_start();
     let names = d.tool_names();
     let mut cats: HashMap<K, u64> = HashMap::new();
     let mut tools: HashMap<String, (u64, usize)> = HashMap::new();
-    let mut top: Vec<(usize, u64)> = vec![];
-    for (i, e) in d.evs.iter().enumerate().skip(start) {
+    let mut top: Vec<TopEv> = vec![];
+    for e in d.live_events() {
         *cats.entry(e.k).or_default() += e.tokens;
         if e.k == K::Result {
             let n = names.get(&e.id).cloned().unwrap_or_else(|| "?".into());
@@ -574,14 +816,24 @@ pub fn breakdown(c: Client, d: &Doc) -> Breakdown {
             t.0 += e.tokens;
             t.1 += 1;
         }
-        top.push((i, e.tokens));
+        let what = match e.k {
+            K::Result => format!("{} 输出", names.get(&e.id).map(|s| s.as_str()).unwrap_or("工具")),
+            K::Call => format!("{} 调用", e.name),
+            k => k.label().to_string(),
+        };
+        top.push(TopEv {
+            tokens: e.tokens,
+            ts: e.ts,
+            what,
+            preview: one_line(&e.text, 60),
+        });
     }
     let est_total: u64 = cats.values().sum();
     let mut cats: Vec<(String, u64)> = cats.into_iter().map(|(k, n)| (k.label().to_string(), n)).collect();
     cats.sort_by_key(|x| std::cmp::Reverse(x.1));
     let mut tools: Vec<(String, u64, usize)> = tools.into_iter().map(|(k, (n, c))| (k, n, c)).collect();
     tools.sort_by_key(|x| std::cmp::Reverse(x.1));
-    top.sort_by_key(|x| std::cmp::Reverse(x.1));
+    top.sort_by_key(|x| std::cmp::Reverse(x.tokens));
     top.truncate(12);
     Breakdown {
         cats,
@@ -598,7 +850,6 @@ pub fn breakdown(c: Client, d: &Doc) -> Breakdown {
 pub fn report(s: &Session, d: &Doc) -> Vec<String> {
     let b = breakdown(s.client, d);
     let mut o = vec![];
-    let names = d.tool_names();
     match b.actual {
         Some(a) => o.push(format!(
             "当前上下文 {} / {}（{}%），实测",
@@ -613,10 +864,18 @@ pub fn report(s: &Session, d: &Doc) -> Vec<String> {
         )),
     }
     if b.compactions > 0 {
-        o.push(format!(
-            "已原生压缩 {} 次，下面只统计最近一次压缩之后的内容",
-            b.compactions
-        ));
+        if !d.retained.is_empty() {
+            o.push(format!(
+                "已原生压缩 {} 次，下面统计最近一次压缩快照保留的 {} 条记录与后续对话",
+                b.compactions,
+                d.retained.len()
+            ));
+        } else {
+            o.push(format!(
+                "已原生压缩 {} 次，下面只统计最近一次压缩之后的内容",
+                b.compactions
+            ));
+        }
     }
     o.push(String::new());
     o.push("构成".into());
@@ -645,18 +904,13 @@ pub fn report(s: &Session, d: &Doc) -> Vec<String> {
     }
     o.push(String::new());
     o.push("最大的几条".into());
-    for (i, n) in &b.top {
-        let e = &d.evs[*i];
-        let what = match e.k {
-            K::Result => format!("{} 输出", names.get(&e.id).map(|s| s.as_str()).unwrap_or("工具")),
-            K::Call => format!("{} 调用", e.name),
-            k => k.label().to_string(),
-        };
-        let when = e.ts.map(|t| local(t)[5..16].to_string()).unwrap_or_default();
+    for item in &b.top {
+        let when = item.ts.map(|t| local(t)[5..16].to_string()).unwrap_or_default();
         o.push(format!(
-            "  {:>7}  {when}  {what}  {}",
-            human_tokens(b.scaled(*n)),
-            one_line(&e.text, 60)
+            "  {:>7}  {when}  {}  {}",
+            human_tokens(b.scaled(item.tokens)),
+            item.what,
+            item.preview
         ));
     }
     let waste = waste(d);
@@ -673,13 +927,12 @@ fn bar(n: u64, total: u64, w: usize) -> String {
     format!("{}{}", "█".repeat(f.min(w)), "░".repeat(w - f.min(w)))
 }
 
-/// Cheap hints: files read again and again, huge single outputs.
+/// Cheap hints: files read again and again, huge single outputs, retained media bloat.
 pub fn waste(d: &Doc) -> Vec<String> {
-    let start = d.live_start();
     let mut reads: HashMap<String, usize> = HashMap::new();
     let mut big = 0usize;
     let mut big_tokens = 0u64;
-    for e in d.evs.iter().skip(start) {
+    for e in d.live_events() {
         if e.k == K::Call && matches!(e.name.as_str(), "Read" | "read" | "view" | "read_file") {
             if let Some(p) = file_arg(&e.input) {
                 *reads.entry(p).or_default() += 1;
@@ -691,6 +944,22 @@ pub fn waste(d: &Doc) -> Vec<String> {
         }
     }
     let mut o = vec![];
+    let media_blocks = d.retained_media.0 + d.live_media.0;
+    let media_bytes = d.retained_media.1 + d.live_media.1;
+    if media_blocks > 0 && media_bytes >= 256 * 1024 {
+        if d.retained_media.0 > 0 {
+            o.push(format!(
+                "活跃上下文含 {media_blocks} 段内联音频/图片数据（共 {}，其中压缩快照保留 {}）；「瘦身后继续」可剥离二进制载荷",
+                human_size(media_bytes),
+                human_size(d.retained_media.1)
+            ));
+        } else {
+            o.push(format!(
+                "活跃上下文含 {media_blocks} 段内联音频/图片数据（共 {}）；「瘦身后继续」可剥离二进制载荷",
+                human_size(media_bytes)
+            ));
+        }
+    }
     let mut rr: Vec<_> = reads.into_iter().filter(|(_, n)| *n >= 3).collect();
     rr.sort_by_key(|x| std::cmp::Reverse(x.1));
     for (p, n) in rr.into_iter().take(3) {
@@ -1048,5 +1317,35 @@ mod tests {
         assert_eq!(window_for(Client::Claude, None, 350_000), 1_000_000);
         assert_eq!(window_for(Client::Codex, Some(258_400), 0), 258_400);
         assert_eq!(parse_count("200k"), Some(200_000));
+    }
+
+    #[test]
+    fn codex_compacted_tracks_nested_pre_tokens_and_retained_media_waste() {
+        let audio = "B".repeat(300_000);
+        let row = serde_json::json!({
+            "timestamp": "2026-12-31T08:57:36.987Z",
+            "type": "compacted",
+            "payload": {
+                "message": "",
+                "replacement_history": [
+                    {
+                        "type": "custom_tool_call_output",
+                        "call_id": "c1",
+                        "output": [
+                            {"type": "input_text", "text": "ok"},
+                            {"type": "input_audio", "audio_url": format!("data:audio/wav;base64,{audio}")}
+                        ]
+                    }
+                ],
+                "latest_token_usage_record": {
+                    "usage": {"input_tokens": 238_949, "total_tokens": 239_197}
+                }
+            }
+        })
+        .to_string();
+        let d = doc(Client::Codex, &[&row]);
+        assert_eq!(d.compactions().next().unwrap().pre_tokens, Some(239_197));
+        assert_eq!(d.retained_media.0, 1);
+        assert!(waste(&d).iter().any(|w| w.contains("压缩快照保留")));
     }
 }

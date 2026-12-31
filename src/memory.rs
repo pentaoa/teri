@@ -112,15 +112,6 @@ pub fn brief(all: &[Session], project: &str) -> R<(Client, String)> {
     Ok((who, out.trim().to_string()))
 }
 
-fn on_path(bin: &str) -> bool {
-    if bin.contains('/') {
-        return Path::new(bin).exists();
-    }
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
-        .unwrap_or(false)
-}
-
 /// Which client writes project briefs: TERI_SUMMARIZER, else the session's own client
 /// when it can run headless, else whichever of claude / codex is installed.
 pub fn summarizer(from: Client) -> Option<Client> {
@@ -131,7 +122,7 @@ pub fn summarizer(from: Client) -> Option<Client> {
     }
     let mut order = vec![from, Client::Claude, Client::Codex];
     order.retain(|c| matches!(c, Client::Claude | Client::Codex));
-    order.into_iter().find(|c| on_path(&c.bin()))
+    order.into_iter().find(|c| c.installed())
 }
 
 /// One headless, tool-less, unsaved call to `who` with `input` on stdin.

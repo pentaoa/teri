@@ -400,20 +400,25 @@ pub fn write_for(s: &Session, p: &Pack, target: Option<Client>) -> R<PathBuf> {
 // Google clients grant file access per directory. Give the selected client a
 // fresh directory containing only the reviewed pack, never the whole archive.
 fn save(mut path: PathBuf, text: &str, target: Option<Client>) -> R<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
     mkdir_private(&packs_dir()).ctx("create packs dir")?;
     if target.is_some_and(Client::read_only) {
         // Gemini splits --include-directories on commas, even in a single argv entry.
-        let parent = fs::canonicalize(packs_dir()).ctx("resolve packs directory")?;
+        let parent = canonical_clean(&packs_dir()).ctx("resolve packs directory")?;
         let dir = parent.join(path.file_stem().ok_or("交接包路径无效")?);
         if target == Some(Client::Gemini) && dir.to_string_lossy().contains(',') {
             return Err("Gemini 会按逗号拆分目录，请把 TERI_HOME 设为不含半角逗号的路径".into());
         }
-        fs::DirBuilder::new().mode(0o700).create(&dir).ctx("创建独立交接目录")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&dir).ctx("创建独立交接目录")?;
+        }
+        #[cfg(not(unix))]
+        fs::DirBuilder::new().create(&dir).ctx("创建独立交接目录")?;
         path = dir.join("handoff.md");
     }
     atomic_write(&path, text.as_bytes()).ctx("write pack")?;
-    fs::canonicalize(path).ctx("resolve pack path")
+    canonical_clean(&path).ctx("resolve pack path")
 }
 
 /// Share the conversation budget between the source sessions, oldest first.

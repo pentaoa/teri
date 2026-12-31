@@ -1,6 +1,6 @@
 # teri user guide
 
-`teri` manages local sessions for Claude Code, Codex, OpenCode, Gemini CLI and Antigravity on **Linux** and **macOS**. The interface is in Simplified Chinese. Use the arrow keys to browse, Enter to choose an action and Esc to go back.
+`teri` manages local sessions for Claude Code, Codex, OpenCode, Gemini CLI and Antigravity on **Linux**, **macOS** and **Windows**. The interface is in Simplified Chinese. Use the arrow keys to browse, Enter to choose an action and Esc to go back.
 
 ## Adding a project
 
@@ -98,7 +98,7 @@ Press `i` on a session (or pick "Context analysis" in the menu):
 
 ## Slim and continue
 
-For when the context is mostly old tool output: teri copies the session into a new one in which every tool output over 1.5k tokens becomes a one-line note (keeping a short head), leaves everything else as it was, and resumes it natively. The original is untouched. Claude and Codex only, for now.
+For when the context is weighed down by old tool output or inline audio/image blobs: teri streams the session into a new copy in which tool outputs over 1.5k tokens and inline audio/image binary blocks (including items retained inside Codex `compacted` snapshots) become one-line notes while prompts, short stdout and encrypted summaries stay intact, registers Codex clones with the local `codex app-server`, and resumes natively. The original is untouched. Claude and Codex only, for now.
 
 ## Compaction policy and hooks
 

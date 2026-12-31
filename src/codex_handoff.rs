@@ -3,6 +3,7 @@
 use crate::util::R;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -100,18 +101,88 @@ pub fn seed(bin: &str, dir: &str, title: &str, path: &Path) -> Option<Thread> {
     run(cmd, dir, title, pack)
 }
 
+fn register_with(mut input: impl Write, output: impl BufRead, tid: &str, name: &str) -> bool {
+    let mut lines = output.lines();
+    let mut seq = 0;
+    let mut req = |method: &str, params: Value| -> bool {
+        seq += 1;
+        let rpc = json!({"method":method,"id":seq,"params":params});
+        if writeln!(input, "{rpc}").is_err() || input.flush().is_err() {
+            return false;
+        }
+        for line in lines.by_ref() {
+            let Ok(line) = line else { return false };
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                return false;
+            };
+            if v["id"] == seq && v.get("method").is_none() {
+                if v.get("error").is_some() || !v["result"].is_object() {
+                    return false;
+                }
+                if method == "initialize" && writeln!(input, r#"{{"method":"initialized"}}"#).is_err() {
+                    return false;
+                }
+                return true;
+            }
+        }
+        false
+    };
+    let ok = req(
+        "initialize",
+        json!({
+            "clientInfo":{"name":"teri","version":env!("CARGO_PKG_VERSION")},
+            "capabilities":{"experimentalApi":true}
+        }),
+    ) && req("thread/resume", json!({"threadId":tid,"excludeTurns":true}));
+    if ok && !name.is_empty() {
+        let _ = req("thread/name/set", json!({"threadId":tid,"name":name}));
+    }
+    ok
+}
+
+/// Register an existing rollout file (`thread/resume` + optional `thread/name/set`) so
+/// Codex Desktop's SQLite index (`state_*.sqlite` / `thread_history_*.sqlite`) discovers it.
+pub fn register(bin: &str, thread_id: &str, title: &str) -> bool {
+    if !valid_thread_id(thread_id) {
+        return false;
+    }
+    let mut cmd = Command::new(bin);
+    cmd.arg("app-server").stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else {
+        return false;
+    };
+    let (Some(input), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let (tx, rx) = mpsc::channel();
+    let (tid, name) = (thread_id.to_owned(), title.to_owned());
+    std::thread::spawn(move || {
+        let _ = tx.send(register_with(input, BufReader::new(stdout), &tid, &name));
+    });
+    let ok = rx.recv_timeout(Duration::from_secs(8)).unwrap_or(false);
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL)
+    };
+    #[cfg(not(unix))]
+    let _ = child.kill();
+    let _ = child.wait();
+    ok
+}
+
 enum Progress {
     Injected(String),
     Done(Option<Thread>),
 }
 
 fn run(mut cmd: Command, dir: &str, title: &str, pack: String) -> Option<Thread> {
-    let mut child = cmd
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
     let input = child.stdin.take()?;
     let output = BufReader::new(child.stdout.take()?);
     let (tx, rx) = mpsc::channel();
@@ -151,7 +222,12 @@ fn run(mut cmd: Command, dir: &str, title: &str, pack: String) -> Option<Thread>
     // The launcher may have forked a separate app-server that owns our pipes.
     // SAFETY: process_group(0) put the child in its own group and its PID
     // cannot be reused before wait(). A negative PID signals only that group.
-    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL)
+    };
+    #[cfg(not(unix))]
+    let _ = child.kill();
     let _ = child.wait();
     result
 }
@@ -238,6 +314,29 @@ mod tests {
     }
 
     #[test]
+    fn register_hydrates_paginated_index_without_loading_turns() {
+        let replies = br#"{"id":1,"result":{}}
+{"id":2,"result":{"thread":{"id":"01a2a83e-c167-7973-a8e7-d8d477120c4a"}}}
+{"id":3,"result":{}}
+"#;
+        let mut sent = vec![];
+        assert!(register_with(
+            &mut sent,
+            &replies[..],
+            "01a2a83e-c167-7973-a8e7-d8d477120c4a",
+            "多模态会话 [瘦身]"
+        ));
+        let requests: Vec<Value> = sent
+            .lines()
+            .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+            .collect();
+        assert_eq!(requests[2]["method"], "thread/resume");
+        assert_eq!(requests[2]["params"]["excludeTurns"], true);
+        assert_eq!(requests[3]["method"], "thread/name/set");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn hung_naming_keeps_the_thread_and_closes_descendant_pipes() {
         use std::io::Read;
         use std::os::fd::OwnedFd;

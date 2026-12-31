@@ -40,6 +40,12 @@ pub struct Cached {
     meta: Meta,
 }
 
+fn is_abs_workspace(p: &str) -> bool {
+    let b = p.as_bytes();
+    let win_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\');
+    Path::new(p).is_absolute() || win_drive || (p.starts_with('/') && !p.starts_with("//"))
+}
+
 fn scan_at(base: &Path, reg: &Registry, cache: &mut HashMap<PathBuf, Cached>) -> Vec<Session> {
     let mut previous = std::mem::take(cache);
     let Ok(tmp) = fs::read_dir(base.join("tmp")) else {
@@ -52,7 +58,7 @@ fn scan_at(base: &Path, reg: &Registry, cache: &mut HashMap<PathBuf, Cached>) ->
     if let Ok(Some(v)) = read_json::<Value>(&base.join("projects.json")) {
         if let Some(projects) = v["projects"].as_object() {
             for (path, key) in projects {
-                if let Some(key) = key.as_str().filter(|_| Path::new(path).is_absolute()) {
+                if let Some(key) = key.as_str().filter(|_| is_abs_workspace(path)) {
                     roots.insert(key.to_string(), path.clone());
                     roots.insert(project_hash(path), path.clone());
                 }
@@ -64,7 +70,7 @@ fn scan_at(base: &Path, reg: &Registry, cache: &mut HashMap<PathBuf, Cached>) ->
         let key = entry.file_name().to_string_lossy().into_owned();
         if let Ok(marker) = fs::read_to_string(entry.path().join(".project_root")) {
             let path = marker.trim();
-            if Path::new(path).is_absolute() {
+            if is_abs_workspace(path) {
                 roots.insert(key.clone(), path.to_string());
                 roots.insert(project_hash(path), path.to_string());
             }

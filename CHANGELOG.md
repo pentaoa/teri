@@ -2,6 +2,22 @@
 
 All notable changes to teri. 中文在前，English follows each section.
 
+## v1.3.0
+
+### 中文
+
+- 新增 Windows（`x86_64-pc-windows-msvc`）原生支持与预编译 `.zip` 发布包。适配 Windows 文件锁、本地时区、扩展长度路径前缀（`\\?\`）、`file:///` 工作区 URI、编辑器调用，以及 `.cmd` 命令包装和 Codex 桌面版（WindowsApps）内置 `codex.exe` 的自动发现。
+- 升级多模态与超大日志的「瘦身后继续」（`teri slim`）：改为按行流式读写（GB 级日志无需整文件载入内存），除大段工具输出外还会剥离 `input_audio`、`input_image`、扩展内联图片以及 Codex `compacted` 快照 `replacement_history` 中残留的二进制载荷，保持 `replacement_history_metadata` 对齐与远端加密摘要完整，并通过本机 `codex app-server` 自动注册新会话索引。
+- 改进 Codex 上下文分析（`i` / `teri ctx`）：快速跳过已被覆盖的旧 `compacted` 快照，解析活跃快照中保留的历史构成、嵌套 `latest_token_usage_record` 压缩前用量与内联音画浪费提示。
+- 同客户端开新 Codex 会话与合并交接也支持经 `codex app-server` 直接载入交接包；清理交接摘录中的附件头部包装与子代理加密载荷噪音。
+
+### English
+
+- Native Windows (`x86_64-pc-windows-msvc`) support and prebuilt `.zip` release archives, including Windows file locking, local time zones, verbatim path prefix (`\\?\`) normalization, `file:///` workspace URIs, editor/pager fallbacks, `.cmd` CLI shims and automatic discovery of `codex.exe` bundled inside Codex Desktop (`WindowsApps`).
+- Multimodal and streaming upgrades for `teri slim`: line-by-line streaming I/O handles multi-GB transcripts with minimal memory, strips inline `input_audio`, `input_image`, extension base64 images and binary blobs retained inside Codex `compacted` `replacement_history` snapshots while preserving `replacement_history_metadata` alignment and encrypted summaries, and registers cloned threads in the Codex desktop index via `codex app-server`.
+- Faster, deeper Codex context analysis (`i` / `teri ctx`): skips superseded historical `compacted` lines, accounts for items retained in the active snapshot, reads nested `latest_token_usage_record` pre-compaction token counts and highlights retained inline media bloat.
+- Same-client Codex restarts and merged handoffs now also load packs directly via `codex app-server`, and handoff excerpts strip attachment boilerplate headers and encrypted subagent payloads.
+
 ## v1.2.0
 
 ### 中文

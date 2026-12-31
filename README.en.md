@@ -17,6 +17,8 @@
   &nbsp;
   <img src="https://img.shields.io/badge/macOS-supported-20252B?style=flat-square" alt="macOS">
   &nbsp;
+  <img src="https://img.shields.io/badge/Windows-x86__64-20252B?style=flat-square" alt="Windows x86_64">
+  &nbsp;
   <img src="https://img.shields.io/badge/Rust-stable-20252B?style=flat-square" alt="Rust stable">
   &nbsp;
   <img src="https://img.shields.io/badge/TUI-Ratatui-FFA4A4?style=flat-square&amp;labelColor=20252B" alt="Ratatui TUI">
@@ -50,9 +52,9 @@
 
 ## Quick start
 
-Use Linux or macOS on x86_64 or ARM64 with [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex CLI](https://github.com/openai/codex), [OpenCode](https://opencode.ai), [Gemini CLI](https://geminicli.com/docs/cli/cli-reference/) or [Antigravity CLI](https://antigravity.google/docs/cli/conversations/). See the [user guide](docs/usage.en.md) for daily use.
+Use Linux or macOS (x86_64, ARM64) or Windows (x86_64) with [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex CLI](https://github.com/openai/codex), [OpenCode](https://opencode.ai), [Gemini CLI](https://geminicli.com/docs/cli/cli-reference/) or [Antigravity CLI](https://antigravity.google/docs/cli/conversations/). See the [user guide](docs/usage.en.md) for daily use.
 
-**Install a binary**  Download the appropriate `.tar.gz` and `SHA256SUMS` from [GitHub Releases](https://github.com/pentaoa/teri/releases/latest). Choose `unknown-linux-musl` for Linux or `apple-darwin` for macOS. Use `aarch64` for Apple silicon or other ARM64 systems and `x86_64` for Intel or AMD. Verify the SHA-256 checksum, extract the archive, place `teri` on your PATH and run `teri --version`.
+**Install a binary**  Download the matching archive and `SHA256SUMS` from [GitHub Releases](https://github.com/pentaoa/teri/releases/latest). Choose `unknown-linux-musl` (`.tar.gz`) for Linux, `apple-darwin` (`.tar.gz`) for macOS, or `x86_64-pc-windows-msvc` (`.zip`) for Windows. Use `aarch64` for Apple silicon or other ARM64 systems and `x86_64` for Intel or AMD. Verify the SHA-256 checksum, extract the archive, place `teri` (`teri.exe` on Windows) on your PATH and run `teri --version`. On Windows, teri automatically discovers `.cmd` CLI shims and the `codex.exe` bundled inside Codex Desktop.
 
 **Build from source**  Install stable Rust and a C compiler.
 
@@ -100,11 +102,11 @@ Press `t` to hand off a session or `z` to save the handoff pack alone. Both open
 | Feature | What it does |
 | --- | --- |
 | **Context gauge** | Reads the token usage each client records (Claude's `usage`, Codex's `token_count`, OpenCode's `tokens`) and shows it as a share of the window |
-| **Context analysis** | Press <kbd>i</kbd>: what the live context is made of (tool output, tool calls, thinking, injected instructions…), split by tool, the largest items, and what could be saved (files read again and again, huge outputs) |
+| **Context analysis** | Press <kbd>i</kbd>: what the live context is made of (tool output, tool calls, thinking, images & attachments, injected instructions…), including items retained inside Codex `compacted` snapshots, split by tool, with the largest items and savings hints (repeated file reads, huge outputs, retained inline media blobs) |
 | **Compaction timeline** | Recognises each client's native compaction record (Claude `compact_boundary`, Codex `compacted`, OpenCode `compaction`) and shows the pre-compaction token count and the summary in the reader |
 | **Handoff pack** | Includes pins, the latest readable native summary and excerpts from the conversation since then. The preview shows estimated tokens and counts of included and shortened text segments |
 | **Pins** | Press <kbd>p</kbd> in the reader to include the current message in the handoff pack. Compaction hooks also use your pins |
-| **Slim and continue** | Copies the session into a new one in which every tool output over 1.5k tokens becomes a one-line note, then resumes it natively. The original is untouched (Claude, Codex) |
+| **Slim and continue** | Streams the session into a new copy in which tool outputs over 1.5k tokens and inline audio/image binary blobs (including items retained inside Codex `compacted` snapshots) become one-line notes while prompts, short stdout and encrypted summaries stay intact, registers it in the desktop index and resumes natively. The original is untouched (Claude, Codex) |
 | **Compaction policy** | Open "Compaction policy…" in the project menu to set automatic compaction and its trigger point per project or globally. teri backs up the configuration before writing |
 | **Shared compaction prompt** | The Claude and OpenCode compaction hooks and Codex’s `experimental_compact_prompt_file` can share `~/.local/share/teri/compact-prompt.md` |
 | **Compaction hooks** | Install `PreCompact` and `SessionStart(compact)`. Before compaction, teri archives the session and saves a handoff pack as a checkpoint. Afterwards it restores pins, to-dos and changed file names |
@@ -131,6 +133,20 @@ Press `t` to hand off a session or `z` to save the handoff pack alone. Both open
 | Status line | `statusLine` → `teri statusline` | Codex has its own | — |
 
 </details>
+
+### Case study: recovering multi-GB multimodal sessions
+
+In long multimodal Codex sessions with frequent screenshots, artwork or audio clips, each server-side `compacted` record writes its retained `replacement_history` (paired 1:1 with `replacement_history_metadata`) onto a single JSONL line—inline base64 `input_audio` and `input_image` blocks included. Over dozens of compactions, the rollout file grows past multiple gigabytes while the final active `compacted` snapshot alone can still carry tens of megabytes of binary blobs. Once the thread nears the context limit again, pre-turn remote compaction must re-upload nearly 100 MB over WebSocket on every turn and gets trapped in 300-second stream timeouts.
+
+<p align="center">
+  <img src="assets/case-slim.en.svg" alt="teri multimodal multi-GB session slimming and compaction recovery" width="100%">
+</p>
+
+Measured locally on two multi-day multimodal Codex sessions:
+
+- **Diagnose (`teri ctx`)** Skips superseded historical snapshots and inspects only the final active `compacted` snapshot plus subsequent turns: in the 2.26 GB Session A (41 compactions, 3,675 tool calls), it pinpointed a single 98.7 MB active snapshot carrying 173 inline audio/image blocks; in the 1.31 GB Session B (31 compactions), it identified 38.7 MB of active inline media alongside 73k tokens of script output noise.
+- **Stream-slim (`teri slim`)** Streams a new session line by line (leaving the original untouched), strips inline audio/image blobs and tool outputs over 1.5k tokens while preserving all prompts, short stdout, encrypted compaction summaries and 1:1 `replacement_history_metadata` alignment, and registers the new thread with the local `codex app-server`. Session A's active snapshot dropped from **98.7 MB to 1.2 MB (-98.8%)** in 4.0 seconds; Session B dropped from **1.31 GB to 137 MB (-89.8%)** in 2.7 seconds with zero inline binary bloat left.
+- **Native compaction or local handoff** With upload payloads back to normal size, native Codex compaction succeeded in a single pass with zero retries—dropping Session A from **245k / 258k (94%) to 37k (14%)** and Session B from **151k / 258k (58%) to 40k (15%)**. When starting fresh or switching clients is preferable, `teri pack` distills the same multi-GB logs locally in ~2.8 seconds into a **~29k-token** handoff pack.
 
 ## Sessions and projects
 
@@ -282,6 +298,8 @@ teri prune --max-size 2G --days 30  # target 2 GB and keep the last 30 days
 | `~/.local/share/teri/marks.json` | Stars and notes |
 | `~/.local/share/teri/events.jsonl` | Compaction hook log (time, session, trigger, context before, checkpoint path, errors) |
 | `~/teri-exports/<project>/` | Exports |
+
+On Windows, `~` maps to `%USERPROFILE%` (default data directory: `%USERPROFILE%\.local\share\teri`).
 
 | Environment variable | Effect |
 | --- | --- |

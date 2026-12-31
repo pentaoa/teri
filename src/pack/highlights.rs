@@ -6,7 +6,25 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+fn strip_attachment_wrapper(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("# Files mentioned by the user:") || trimmed.starts_with("# Files pasted by the user:") {
+        if let Some((_, req)) = trimmed.split_once("## My request:") {
+            let req = req.trim_start();
+            if !req.is_empty() {
+                return req;
+            }
+        }
+    }
+    text
+}
+
 fn excerpts(text: &str, kind: K) -> Vec<&str> {
+    let text = if kind == K::User {
+        strip_attachment_wrapper(text)
+    } else {
+        text
+    };
     static RULE: OnceLock<Regex> = OnceLock::new();
     let rule = RULE.get_or_init(|| {
         Regex::new(concat!(

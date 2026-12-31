@@ -6,7 +6,7 @@ use crate::util::*;
 use regex::Regex;
 use serde_json::Value;
 use std::fs;
-use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -255,7 +255,20 @@ pub fn role_label(c: Client, m: &Msg) -> &'static str {
 }
 
 /// Codex wraps shell commands in JS (`tools.exec_command({cmd:"…"})`); show just the commands.
+/// Also summarize encrypted subagent launches (`[spawn_agent] {"task_name":"…","message":"gAAAAAB…"}`).
 pub fn tool_summary(text: &str) -> String {
+    if text.contains("gAAAAAB") && text.contains("task_name") {
+        static TASK_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        let re = TASK_RE.get_or_init(|| Regex::new(r#""task_name"\s*:\s*"((?:[^"\\]|\\.)*)""#).expect("task regex"));
+        if let Some(t) = re.captures(text).and_then(|c| c.get(1)) {
+            let name = if text.starts_with('[') {
+                text.split(']').next().map(|s| format!("{s}] ")).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            return format!("{name}{}", t.as_str());
+        }
+    }
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(r#"(?s)(?:\bcmd|"cmd")\s*:\s*(?:"((?:[^"\\]|\\.)*)"|`([^`]*)`)"#).expect("cmd regex")
@@ -349,7 +362,7 @@ pub fn handoff_cmd(from: Client, to: Client, dir: &str, pack_path: &Path, title:
     c.current_dir(dir);
     let ask = "请根据历史资料复述目标、关键约束、进度和下一步，标明缺失或不确定之处，等我确认再动手。";
     let source = from.label();
-    if to == Client::Codex && from != to {
+    if to == Client::Codex {
         if let Some(thread) = crate::codex_handoff::seed(&bin, dir, title, pack_path) {
             c.arg("resume").arg(thread.id);
             if !thread.named && !title.is_empty() {
@@ -467,20 +480,34 @@ pub fn export(s: &Session, kind: ExportKind, project: &str) -> R<(PathBuf, usize
             (format!("{base}.json"), t.into_bytes(), n)
         }
         ExportKind::Raw => {
-            let raw = read_all(s)?;
-            let mut out = Vec::with_capacity(raw.len());
-            let mut n = 0;
-            for l in raw.split(|b| *b == b'\n') {
-                if l.is_empty() {
-                    continue;
+            let out_name = format!("{base}.jsonl");
+            let p = dir.join(out_name);
+            let mut r = s.reader()?;
+            let mut n = 0usize;
+            atomic_write_stream(&p, |w| {
+                let mut buf = Vec::with_capacity(1 << 16);
+                loop {
+                    buf.clear();
+                    let read = r.read_until(b'\n', &mut buf)?;
+                    if read == 0 {
+                        break;
+                    }
+                    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                        buf.pop();
+                    }
+                    if buf.is_empty() {
+                        continue;
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+                    let (redacted, k) = redact(&line);
+                    n += k;
+                    w.write_all(redacted.as_bytes())?;
+                    w.write_all(b"\n")?;
                 }
-                let line = String::from_utf8_lossy(l);
-                let (r, k) = redact(&line);
-                n += k;
-                out.extend_from_slice(r.as_bytes());
-                out.push(b'\n');
-            }
-            (format!("{base}.jsonl"), out, n)
+                Ok(())
+            })
+            .ctx(format!("write {}", p.display()))?;
+            return Ok((p, n));
         }
     };
     let p = dir.join(name);
@@ -502,8 +529,6 @@ pub fn copy_to(s: &Session, from_root: &str, to_root: &str) -> R<(String, PathBu
     if s.client.read_only() {
         return Err(format!("{} 的原生记录为只读", s.client.label()));
     }
-    let raw = read_all(s)?;
-    let text = String::from_utf8(raw).map_err(|_| "会话文件不是合法的 UTF-8")?;
     let new_id = match s.client {
         Client::Claude => uuid_v4(),
         Client::Codex => uuid_v7(),
@@ -512,24 +537,46 @@ pub fn copy_to(s: &Session, from_root: &str, to_root: &str) -> R<(String, PathBu
     let old_cwd = if s.meta.cwd.is_empty() {
         from_root.to_string()
     } else {
-        s.meta.cwd.clone()
+        clean_path_str(&s.meta.cwd)
     };
-    let new_cwd = if within(&old_cwd, from_root) {
-        format!("{to_root}{}", &old_cwd[from_root.len()..])
+    let new_cwd = if let Some(rest) = rel_within(&old_cwd, from_root) {
+        format!("{to_root}{rest}")
     } else {
         to_root.to_string()
     };
-    let re = rewrite_path_re(from_root);
-    let mut out = String::with_capacity(text.len() + 1024);
-    for l in text.split_inclusive('\n') {
-        let l2 = re.replace_all(l, format!("{}${{1}}", to_root.replace('$', "$$")).as_str());
-        out.push_str(&l2.replace(&s.meta.id, &new_id));
-    }
     let dst = native_dst(s.client, &new_id, &new_cwd)?;
     if dst.exists() {
         return Err(format!("{} 已存在", dst.display()));
     }
-    atomic_write(&dst, out.as_bytes()).ctx(format!("写入 {}", dst.display()))?;
+    let re = rewrite_path_re(from_root);
+    let rep = format!("{}${{1}}", to_root.replace('$', "$$"));
+    let esc_old = from_root
+        .contains('\\')
+        .then(|| rewrite_path_re(&from_root.replace('\\', r"\\")));
+    let esc_rep = format!("{}${{1}}", to_root.replace('\\', r"\\").replace('$', "$$"));
+    let mut r = s.reader()?;
+    atomic_write_stream(&dst, |w| {
+        let mut buf = Vec::with_capacity(1 << 16);
+        loop {
+            buf.clear();
+            if r.read_until(b'\n', &mut buf)? == 0 {
+                break;
+            }
+            let l = std::str::from_utf8(&buf)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "会话文件不是合法的 UTF-8"))?;
+            let mut cow = re.replace_all(l, rep.as_str()).into_owned();
+            if let Some(re_esc) = &esc_old {
+                cow = re_esc.replace_all(&cow, esc_rep.as_str()).into_owned();
+            }
+            let final_line = cow.replace(&s.meta.id, &new_id);
+            w.write_all(final_line.as_bytes())?;
+        }
+        Ok(())
+    })
+    .ctx(format!("写入 {}", dst.display()))?;
+    if s.client == Client::Codex {
+        register_codex_clone(s, &new_id, None);
+    }
     Ok((new_id, dst))
 }
 
@@ -568,31 +615,42 @@ pub fn fork_at(s: &Session, turns: usize, fallback_dir: &str) -> R<(Command, Str
     if s.client.read_only() {
         return Err(format!("{} 的原生记录为只读", s.client.label()));
     }
-    let raw = read_all(s)?;
-    let text = String::from_utf8(raw).map_err(|_| "会话文件不是合法的 UTF-8")?;
     let new_id = match s.client {
         Client::Claude => uuid_v4(),
         _ => uuid_v7(),
     };
-    let mut out = String::with_capacity(text.len());
-    let mut seen = 0usize;
-    for l in text.split_inclusive('\n') {
-        if let Ok(v) = serde_json::from_str::<Value>(l.trim_end()) {
-            let p = parse::parse(s.client.key(), &v, FULL);
-            if p.kind == "message" && p.role == "user" && !p.text.trim().is_empty() {
-                seen += 1;
-                if seen > turns {
-                    break;
-                }
-            }
-        }
-        out.push_str(&l.replace(&s.meta.id, &new_id));
-    }
     let dst = native_dst(s.client, &new_id, &dir)?;
     if dst.exists() {
         return Err(format!("{} 已存在", dst.display()));
     }
-    atomic_write(&dst, out.as_bytes()).ctx(format!("写入 {}", dst.display()))?;
+    let mut r = s.reader()?;
+    let mut seen = 0usize;
+    atomic_write_stream(&dst, |w| {
+        let mut buf = Vec::with_capacity(1 << 16);
+        loop {
+            buf.clear();
+            if r.read_until(b'\n', &mut buf)? == 0 {
+                break;
+            }
+            let l = std::str::from_utf8(&buf)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "会话文件不是合法的 UTF-8"))?;
+            if let Ok(v) = serde_json::from_str::<Value>(l.trim_end()) {
+                let p = parse::parse(s.client.key(), &v, FULL);
+                if p.kind == "message" && p.role == "user" && !p.text.trim().is_empty() {
+                    seen += 1;
+                    if seen > turns {
+                        break;
+                    }
+                }
+            }
+            w.write_all(l.replace(&s.meta.id, &new_id).as_bytes())?;
+        }
+        Ok(())
+    })
+    .ctx(format!("写入 {}", dst.display()))?;
+    if s.client == Client::Codex {
+        register_codex_clone(s, &new_id, Some(&format!(" [前{turns}轮]")));
+    }
     let mut ns = s.clone();
     ns.meta.id = new_id.clone();
     Ok((
@@ -632,111 +690,316 @@ fn slim_note(text: &str, tokens: u64) -> String {
     )
 }
 
-fn block_text(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Array(a) => a
-            .iter()
-            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
+fn is_media_block(b: &Value) -> bool {
+    matches!(
+        b["type"].as_str().unwrap_or(""),
+        "image" | "input_image" | "audio" | "input_audio" | "document" | "input_file"
+    )
+}
+
+/// Shrink one tool output in place; returns estimated tokens saved.
+/// Preserves short accompanying text when stripping inline multimodal blocks (`input_audio`,
+/// `input_image`, `image`), and handles Codex object/JSON-string envelopes as well.
+fn slim_value(out: &mut Value, claude_blocks: bool) -> u64 {
+    let block_ty = if claude_blocks { "text" } else { "input_text" };
+    match out {
+        Value::Array(arr) => {
+            let (mc, mb, mt) = crate::context::media_stats(&Value::Array(arr.clone()));
+            let text: String = arr
+                .iter()
+                .filter(|b| !is_media_block(b))
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let text_toks = est_tokens(&text);
+            let total_toks = text_toks + mt;
+            if total_toks <= SLIM_THRESHOLD && mb <= 16 * 1024 {
+                return 0;
+            }
+            if mc > 0 && text_toks <= SLIM_THRESHOLD {
+                // Keep short text results intact; replace only the heavy binary blocks.
+                let media_note = format!(
+                    "[teri 瘦身：已省略 {mc} 段内联音频/图片输出（原始约 {}）。需要时请重新运行对应命令。]",
+                    human_size(mb)
+                );
+                let saved = mt.max(1).saturating_sub(est_tokens(&media_note));
+                arr.retain(|b| !is_media_block(b));
+                arr.push(serde_json::json!({"type": block_ty, "text": media_note}));
+                return saved.max(1);
+            }
+            let note = if mc > 0 {
+                format!(
+                    "[teri 瘦身：这里原本是约 {} token 的工具输出（含 {mc} 段音频/图片，约 {}），已省略。需要时请重新运行对应命令或读取文件。开头：{}]",
+                    human_tokens(total_toks),
+                    human_size(mb),
+                    one_line(&text, 300)
+                )
+            } else {
+                slim_note(&text, total_toks)
+            };
+            let saved = total_toks.saturating_sub(est_tokens(&note)).max(1);
+            *out = serde_json::json!([{"type": block_ty, "text": note}]);
+            saved
+        }
+        Value::Object(map) => {
+            for key in ["content", "output"] {
+                if let Some(inner) = map.get_mut(key) {
+                    let n = slim_value(inner, claude_blocks);
+                    if n > 0 {
+                        return n;
+                    }
+                }
+            }
+            let s = Value::Object(map.clone()).to_string();
+            let t = est_tokens(&s);
+            if t <= SLIM_THRESHOLD {
+                return 0;
+            }
+            let note = slim_note(&s, t);
+            let saved = t.saturating_sub(est_tokens(&note)).max(1);
+            *out = Value::String(note);
+            saved
+        }
+        Value::String(s) => {
+            if s.len() > 6_000 && s.trim_start().starts_with('{') {
+                if let Ok(mut inner) = serde_json::from_str::<Value>(s) {
+                    let n = slim_value(&mut inner, claude_blocks);
+                    if n > 0 {
+                        *s = inner.to_string();
+                        return n;
+                    }
+                }
+            }
+            let t = est_tokens(s);
+            if t <= SLIM_THRESHOLD {
+                return 0;
+            }
+            let note = slim_note(s, t);
+            let saved = t.saturating_sub(est_tokens(&note)).max(1);
+            *out = Value::String(note);
+            saved
+        }
+        _ => 0,
     }
 }
 
-/// Shrink one tool output in place; returns tokens saved.
-fn slim_value(out: &mut Value, images: bool) -> u64 {
-    let text = block_text(out);
-    let imgs = out
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|b| b["type"] == "image" || b["type"] == "input_image")
-                .count()
-        })
-        .unwrap_or(0) as u64;
-    let t = est_tokens(&text) + if images { imgs * 1_500 } else { 0 };
-    if t <= SLIM_THRESHOLD {
+/// Strip oversized inline base64 media (`> 16 KB`) from a message's content array while
+/// preserving every user/assistant text block untouched.
+fn slim_message_media(content: &mut Value) -> u64 {
+    let Some(arr) = content.as_array_mut() else {
+        return 0;
+    };
+    let (mc, mb, mt) = crate::context::media_stats(&Value::Array(arr.clone()));
+    if mc == 0 || mb <= 16 * 1024 {
         return 0;
     }
-    let note = slim_note(&text, t);
-    let saved = t.saturating_sub(est_tokens(&note));
-    *out = match out {
-        // keep the client's own shape: a list of text blocks stays a list
-        Value::Array(_) => serde_json::json!([{"type": if images { "text" } else { "input_text" }, "text": note}]),
-        _ => Value::String(note),
-    };
+    let note = format!(
+        "[teri 瘦身：已省略 {mc} 个历史内联图片/音频附件（原始约 {}）]",
+        human_size(mb)
+    );
+    let saved = mt.max(1).saturating_sub(est_tokens(&note)).max(1);
+    arr.retain(|b| !is_media_block(b));
+    arr.push(serde_json::json!({"type": "input_text", "text": note}));
     saved
 }
 
-/// A copy of the session, resumable natively, with large tool outputs replaced by a
-/// one-line note. The original stays untouched. Returns (new id, file, tokens saved).
+fn slim_codex_item(item: &mut Value) -> u64 {
+    let pt = item["type"].as_str().unwrap_or("");
+    if pt.ends_with("_output") {
+        slim_value(&mut item["output"], false)
+    } else if pt == "message" {
+        slim_message_media(&mut item["content"])
+    } else if pt == "Extension" {
+        let len = item["result"].as_str().map_or(0, str::len);
+        if len <= 16 * 1024 {
+            return 0;
+        }
+        let saved_path = item["savedPath"].as_str().unwrap_or("");
+        let note = if saved_path.is_empty() {
+            format!("[teri 瘦身：已省略内联扩展结果数据（约 {}）]", human_size(len as u64))
+        } else {
+            format!(
+                "[teri 瘦身：已省略内联扩展图像数据（约 {}），原文件：{saved_path}]",
+                human_size(len as u64)
+            )
+        };
+        item["result"] = Value::String(note);
+        1_600
+    } else {
+        0
+    }
+}
+
+fn register_codex_clone(s: &Session, new_id: &str, suffix: Option<&str>) {
+    let mut registered_title = String::new();
+    if s.meta.named && !s.meta.title.trim().is_empty() {
+        let base = handoff_title(s);
+        if !base.is_empty() {
+            let title = match suffix {
+                Some(sfx) => format!("{base}{sfx}"),
+                None => base,
+            };
+            let line = serde_json::json!({
+                "id": new_id,
+                "thread_name": title,
+                "updated_at": chrono_like(now_ms()),
+            });
+            let idx = codex_home().join("session_index.jsonl");
+            if idx.exists() {
+                let _ = append_line(&idx, &line.to_string());
+            } else {
+                let _ = atomic_write(&idx, format!("{line}\n").as_bytes());
+            }
+            registered_title = title;
+        }
+    }
+    if !cfg!(test) && Client::Codex.installed() {
+        let has_sqlite = fs::read_dir(codex_home())
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                n.starts_with("state_") && n.ends_with(".sqlite")
+            });
+        if has_sqlite {
+            let _ = crate::codex_handoff::register(&Client::Codex.bin(), new_id, &registered_title);
+        }
+    }
+}
+
+/// A copy of the session, resumable natively, with large tool outputs and inline
+/// multimodal blobs (`input_audio`, `input_image`, including those retained inside
+/// Codex `compacted` snapshots) replaced by a one-line note. Streams line-by-line
+/// so multi-GB sessions require minimal RAM. The original stays untouched.
+/// Returns (new id, file, tokens saved).
 pub fn slim_copy(s: &Session) -> R<(String, PathBuf, u64)> {
     if s.client.read_only() {
         return Err(format!("{} 的原生记录为只读", s.client.label()));
     }
-    let raw = read_all(s)?;
-    let text = String::from_utf8(raw).map_err(|_| "会话文件不是合法的 UTF-8")?;
     let new_id = match s.client {
         Client::Claude => uuid_v4(),
         Client::Codex => uuid_v7(),
         _ => return Err(format!("{} 会话暂不支持瘦身", s.client.label())),
     };
-    let mut saved = 0u64;
-    let mut out = String::with_capacity(text.len());
-    for l in text.split_inclusive('\n') {
-        let body = l.trim_end_matches('\n');
-        let mut changed = false;
-        if body.contains("tool_result") || body.contains("_output") {
-            if let Ok(mut v) = serde_json::from_str::<Value>(body) {
-                match s.client {
-                    Client::Claude => {
-                        if let Some(blocks) = v["message"]["content"].as_array_mut() {
-                            for b in blocks.iter_mut().filter(|b| b["type"] == "tool_result") {
-                                let n = slim_value(&mut b["content"], true);
-                                if n > 0 {
-                                    saved += n;
-                                    changed = true;
-                                }
-                            }
-                        }
-                        if changed {
-                            // the readable copy Claude keeps next to the API content
-                            if let Some(o) = v.as_object_mut() {
-                                o.remove("toolUseResult");
-                            }
-                        }
-                    }
-                    Client::Codex => {
-                        let pt = v["payload"]["type"].as_str().unwrap_or("").to_string();
-                        if v["type"] == "response_item" && pt.ends_with("_output") {
-                            let n = slim_value(&mut v["payload"]["output"], false);
-                            if n > 0 {
-                                saved += n;
-                                changed = true;
-                            }
-                        }
-                    }
-                    Client::OpenCode | Client::Gemini | Client::Antigravity => {}
-                }
-                if changed {
-                    out.push_str(&v.to_string().replace(&s.meta.id, &new_id));
-                    out.push('\n');
-                    continue;
-                }
-            }
-        }
-        out.push_str(&l.replace(&s.meta.id, &new_id));
-    }
-    if saved == 0 {
-        return Err("没有超过 1.5k token 的工具输出，不需要瘦身".into());
-    }
     let cwd = if s.meta.cwd.is_empty() { "." } else { &s.meta.cwd };
     let dst = native_dst(s.client, &new_id, cwd)?;
     if dst.exists() {
         return Err(format!("{} 已存在", dst.display()));
     }
-    atomic_write(&dst, out.as_bytes()).ctx(format!("写入 {}", dst.display()))?;
+    let mut r = s.reader()?;
+    let mut total_saved = 0u64;
+    let mut live_saved = 0u64;
+    let mut any_changed = false;
+
+    atomic_write_stream(&dst, |w| {
+        let mut buf = Vec::with_capacity(1 << 16);
+        loop {
+            buf.clear();
+            if r.read_until(b'\n', &mut buf)? == 0 {
+                break;
+            }
+            let l = std::str::from_utf8(&buf)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "会话文件不是合法的 UTF-8"))?;
+            let body = l.trim_end_matches(['\n', '\r']);
+            let mut changed = false;
+            let may_need_slim = match s.client {
+                Client::Claude => body.contains("tool_result"),
+                Client::Codex => {
+                    body.contains("_output")
+                        || body.contains("\"compacted\"")
+                        || body.contains("input_audio")
+                        || body.contains("input_image")
+                        || body.contains("\"Extension\"")
+                }
+                _ => false,
+            };
+            if may_need_slim {
+                if let Ok(mut v) = serde_json::from_str::<Value>(body) {
+                    match s.client {
+                        Client::Claude => {
+                            if let Some(blocks) = v["message"]["content"].as_array_mut() {
+                                for b in blocks.iter_mut().filter(|b| b["type"] == "tool_result") {
+                                    let n = slim_value(&mut b["content"], true);
+                                    if n > 0 {
+                                        total_saved += n;
+                                        live_saved += n;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if changed {
+                                // the readable copy Claude keeps next to the API content
+                                if let Some(o) = v.as_object_mut() {
+                                    o.remove("toolUseResult");
+                                }
+                            }
+                        }
+                        Client::Codex => match v["type"].as_str().unwrap_or("") {
+                            "response_item" => {
+                                let n = slim_codex_item(&mut v["payload"]);
+                                if n > 0 {
+                                    total_saved += n;
+                                    live_saved += n;
+                                    changed = true;
+                                }
+                            }
+                            "event_msg" if v["payload"]["type"] == "item_completed" => {
+                                if slim_codex_item(&mut v["payload"]["item"]) > 0 {
+                                    changed = true;
+                                }
+                            }
+                            "compacted" => {
+                                let mut snap_saved = 0u64;
+                                if let Some(rh) = v["payload"]["replacement_history"].as_array_mut() {
+                                    for item in rh {
+                                        let n = slim_codex_item(item);
+                                        if n > 0 {
+                                            snap_saved += n;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                // A compaction snapshot supersedes earlier live items.
+                                live_saved = snap_saved;
+                                total_saved += snap_saved;
+                            }
+                            _ => {}
+                        },
+                        Client::OpenCode | Client::Gemini | Client::Antigravity => {}
+                    }
+                    if changed {
+                        any_changed = true;
+                        let serialized = v.to_string().replace(&s.meta.id, &new_id);
+                        w.write_all(serialized.as_bytes())?;
+                        w.write_all(b"\n")?;
+                        continue;
+                    }
+                }
+            }
+            w.write_all(l.replace(&s.meta.id, &new_id).as_bytes())?;
+        }
+        if !any_changed {
+            return Err(std::io::Error::other(
+                "没有超过 1.5k token 的工具输出或大段内联媒体，不需要瘦身",
+            ));
+        }
+        Ok(())
+    })
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::Other {
+            e.to_string()
+        } else {
+            format!("写入 {}：{e}", dst.display())
+        }
+    })?;
+
+    if s.client == Client::Codex {
+        register_codex_clone(s, &new_id, Some(" [瘦身]"));
+    }
+    let saved = if live_saved > 0 { live_saved } else { total_saved };
     Ok((new_id, dst, saved))
 }
 
@@ -1027,5 +1290,109 @@ mod tests {
     #[test]
     fn fences_escape() {
         assert!(fence("a ``` b").starts_with("````\n"));
+    }
+
+    #[test]
+    fn codex_slim_strips_audio_images_and_compacted_replacement_history() {
+        let home = std::env::temp_dir().join(format!("teri-slim-{}", rand_hex(8)));
+        fs::create_dir_all(home.join("sessions/2026/12/31")).unwrap();
+        std::env::set_var("CODEX_HOME", &home);
+        let old_id = "01900000-0000-7000-8000-000000000001";
+        let src = home.join(format!(
+            "sessions/2026/12/31/rollout-2026-12-31T00-00-00-{old_id}.jsonl"
+        ));
+        let blob = "A".repeat(40_000);
+        let lines = [
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": {"id": old_id, "cwd": "/proj"}
+            }),
+            serde_json::json!({
+                "type": "compacted",
+                "payload": {
+                    "message": "",
+                    "replacement_history": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": "保留用户原话"},
+                                {"type": "input_image", "image_url": format!("data:image/png;base64,{blob}")}
+                            ]
+                        },
+                        {
+                            "type": "custom_tool_call_output",
+                            "call_id": "c1",
+                            "output": [
+                                {"type": "input_text", "text": "Script completed"},
+                                {"type": "input_audio", "audio_url": format!("data:audio/wav;base64,{blob}")}
+                            ]
+                        },
+                        {
+                            "type": "compaction",
+                            "encrypted_content": "gAAAAAB_keep_me"
+                        }
+                    ],
+                    "replacement_history_metadata": [{}, {}, {}]
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "c2",
+                    "output": [
+                        {"type": "input_text", "text": "Wall time 0.3s"},
+                        {"type": "input_audio", "audio_url": format!("data:audio/wav;base64,{blob}")}
+                    ]
+                }
+            }),
+        ];
+        let raw = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+        fs::write(&src, &raw).unwrap();
+        let s = Session {
+            client: Client::Codex,
+            path: Some(src.clone()),
+            size: raw.len() as u64,
+            mtime: 0,
+            arch: Arch::None,
+            arch_size: 0,
+            meta: Meta {
+                id: old_id.into(),
+                cwd: "/proj".into(),
+                title: "多模态会话".into(),
+                named: true,
+                ..Meta::default()
+            },
+        };
+        let (new_id, dst, saved) = slim_copy(&s).unwrap();
+        assert_ne!(new_id, old_id);
+        assert!(saved > 1_000);
+        let slimmed = fs::read_to_string(&dst).unwrap();
+        assert!(slimmed.len() < raw.len() / 5);
+        assert!(!slimmed.contains(&blob));
+        assert!(slimmed.contains("保留用户原话"));
+        assert!(slimmed.contains("Script completed"));
+        assert!(slimmed.contains("Wall time 0.3s"));
+        assert!(slimmed.contains("gAAAAAB_keep_me"));
+        let rows: Vec<Value> = slimmed.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(rows[0]["payload"]["id"], new_id);
+        assert_eq!(
+            rows[1]["payload"]["replacement_history"].as_array().unwrap().len(),
+            rows[1]["payload"]["replacement_history_metadata"]
+                .as_array()
+                .unwrap()
+                .len()
+        );
+        let idx = fs::read_to_string(home.join("session_index.jsonl")).unwrap();
+        assert!(idx.contains(&new_id) && idx.contains("多模态会话 [瘦身]"));
+        std::env::remove_var("CODEX_HOME");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn subagent_tool_summary_hides_ciphertext() {
+        let raw = r#"[spawn_agent] {"task_name":"vol5_comparison","message":"gAAAAABrNQ9qw7GDz0Vl8QgwFTBbf8Ds"}"#;
+        assert_eq!(tool_summary(raw), "[spawn_agent] vol5_comparison");
     }
 }

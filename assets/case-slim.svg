@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 404" width="920" height="404" role="img" aria-label="teri 多模态巨型会话瘦身与原生压缩恢复实测">
+  <rect width="920" height="404" rx="12" fill="#161922" stroke="#2A3142" stroke-width="1.5"/>
+  <path d="M12 0.75 H908 A11.25 11.25 0 0 1 919.25 12 V42 H0.75 V12 A11.25 11.25 0 0 1 12 0.75 Z" fill="#1E2330"/>
+  <line x1="1" y1="42" x2="919" y2="42" stroke="#2A3142" stroke-width="1"/>
+
+  <circle cx="22" cy="21" r="5.5" fill="#FF5F56"/>
+  <circle cx="40" cy="21" r="5.5" fill="#FFBD2E"/>
+  <circle cx="58" cy="21" r="5.5" fill="#27C93F"/>
+
+  <rect x="78" y="11" width="46" height="20" rx="4" fill="#7BD88F"/>
+  <text x="101" y="25" text-anchor="middle" fill="#161922" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">teri</text>
+  <text x="134" y="25" fill="#E6EDF3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600">多模态巨型会话瘦身与原生压缩恢复实测</text>
+  <text x="896" y="25" text-anchor="end" fill="#8B949E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12">流式 I/O · 原会话只读保留</text>
+
+  <!-- Panel 1: Session A (2.26 GB) -->
+  <rect x="22" y="60" width="426" height="244" rx="6" fill="#191D28" stroke="#36415C" stroke-width="1.2"/>
+  <rect x="34" y="51" width="352" height="18" fill="#161922"/>
+  <text x="40" y="64" fill="#E6EDF3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600"><tspan fill="#7BD88F">¹</tspan>会话 A · 2.26 GB（41 次压缩，卡在 300s 超时）</text>
+
+  <!-- A.1 Active compacted snapshot -->
+  <text x="38" y="88" fill="#9DA7B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">活跃压缩快照载荷（compacted 单行，含 173 段音画）</text>
+  <text x="38" y="107" fill="#8B949E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">瘦身前</text>
+  <rect x="92" y="96" width="196" height="13" rx="3" fill="#252B3B"/>
+  <rect x="92" y="96" width="196" height="13" rx="3" fill="#F07178"/>
+  <text x="298" y="107" fill="#F07178" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600">98.7 MB</text>
+
+  <text x="38" y="126" fill="#E6EDF3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">瘦身后</text>
+  <rect x="92" y="115" width="196" height="13" rx="3" fill="#252B3B"/>
+  <rect x="92" y="115" width="4" height="13" rx="2" fill="#7BD88F"/>
+  <text x="298" y="126" fill="#7BD88F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">1.2 MB  (-98.8%)</text>
+
+  <!-- A.2 Rollout JSONL disk size -->
+  <text x="38" y="156" fill="#9DA7B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">会话日志体积（33,142 行 JSONL，流式耗时 4.0s）</text>
+  <text x="38" y="175" fill="#8B949E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">瘦身前</text>
+  <rect x="92" y="164" width="196" height="13" rx="3" fill="#252B3B"/>
+  <rect x="92" y="164" width="196" height="13" rx="3" fill="#F59E56"/>
+  <text x="298" y="175" fill="#F59E56" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600">2.26 GB</text>
+
+  <text x="38" y="194" fill="#E6EDF3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">瘦身后</text>
+  <rect x="92" y="183" width="196" height="13" rx="3" fill="#252B3B"/>
+  <rect x="92" y="183" width="19" height="13" rx="3" fill="#7BD88F"/>
+  <text x="298" y="194" fill="#7BD88F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">221 MB  (-90.5%)</text>
+
+  <!-- A.3 Active context window -->
+  <text x="38" y="224" fill="#9DA7B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">活跃上下文水位（258k 窗口，瘦身并执行原生压缩后）</text>
+  <text x="38" y="243" fill="#8B949E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">处理前</text>
+  <rect x="92" y="232" width="196" height="13" rx="3" fill="#252B3B"/>
+  <rect x="92" y="232" width="186" height="13" rx="3" fill="#F07178"/>
+  <text x="298" y="243" fill="#F07178" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600">245k / 258k (94%)</text>
+
+  <text x="38" y="262" fill="#E6EDF3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">恢复后</text>
+  <rect x="92" y="251" width="196" height="13" rx="3" fill="#252B3B"/>
+  <rect x="92" y="251" width="28" height="13" rx="3" fill="#7BD88F"/>
+  <text x="298" y="262" fill="#7BD88F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">37k / 258k  (14%)</text>
+
+  <text x="38" y="288" fill="#8B949E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">远端压缩：每次重传 ~100 MB 超时失败  ──▸  <tspan fill="#7BD88F">61s 一次通过（0 重试）</tspan></text>
+
+  <!-- Panel 2: Session B (1.31 GB) -->
+  <rect x="472" y="60" width="426" height="244" rx="6" fill="#191D28" stroke="#36415C" stroke-width="1.2"/>
+  <rect x="484" y="51" width="344" height="18" fill="#161922"/>
+  <text x="490" y="64" fill="#E6EDF3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600"><tspan fill="#7BD88F">²</tspan>会话 B · 1.31 GB（31 次压缩，66 段内联音画）</text>
+
+  <!-- B.1 Active media payload -->
+  <text x="488" y="88" fill="#9DA7B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">活跃上下文内联音画（其中压缩快照保留 23.1 MB）</text>
+  <text x="488" y="107" fill="#8B949E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">瘦身前</text>
+  <rect x="542" y="96" width="196" height="13" rx="3" fill="#252B3B"/>
+  <rect x="542" y="96" width="196" height="13" rx="3" fill="#F07178"/>
+  <text x="748" y="107" fill="#F07178" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600">38.7 MB</text>
+
+  <text x="488" y="126" fill="#E6EDF3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">瘦身后</text>
+  <rect x="542" y="115" width="196" height="13" rx="3" fill="#252B3B"/>
+  <rect x="542" y="115" width="3" height="13" rx="1.5" fill="#7BD88F"/>
+  <text x="748" y="126" fill="#7BD88F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">0 MB    (-100%)</text>
+
+  <!-- B.2 Rollout JSONL disk size -->
+  <text x="488" y="156" fill="#9DA7B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">会话日志体积（剥离二进制与大输出，流式耗时 2.7s）</text>
+  <text x="488" y="175" fill="#8B949E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">瘦身前</text>
+  <rect x="542" y="164" width="196" height="13" rx="3" fill="#252B3B"/>
+  <rect x="542" y="164" width="196" height="13" rx="3" fill="#F59E56"/>
+  <text x="748" y="175" fill="#F59E56" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600">1.31 GB</text>
+
+  <text x="488" y="194" fill="#E6EDF3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">瘦身后</text>
+  <rect x="542" y="183" width="196" height="13" rx="3" fill="#252B3B"/>
+  <rect x="542" y="183" width="20" height="13" rx="3" fill="#7BD88F"/>
+  <text x="748" y="194" fill="#7BD88F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">137 MB  (-89.8%)</text>
+
+  <!-- B.3 Active context window -->
+  <text x="488" y="224" fill="#9DA7B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">活跃上下文水位（258k 窗口，瘦身并执行原生压缩后）</text>
+  <text x="488" y="243" fill="#8B949E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">处理前</text>
+  <rect x="542" y="232" width="196" height="13" rx="3" fill="#252B3B"/>
+  <rect x="542" y="232" width="115" height="13" rx="3" fill="#F59E56"/>
+  <text x="748" y="243" fill="#F59E56" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600">151k / 258k (58%)</text>
+
+  <text x="488" y="262" fill="#E6EDF3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">恢复后</text>
+  <rect x="542" y="251" width="196" height="13" rx="3" fill="#252B3B"/>
+  <rect x="542" y="251" width="30" height="13" rx="3" fill="#7BD88F"/>
+  <text x="748" y="262" fill="#7BD88F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">40k / 258k  (15%)</text>
+
+  <text x="488" y="288" fill="#8B949E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">工具输出噪音：73k token（占 48%）  ──▸  <tspan fill="#7BD88F">47s 压缩后仅 352 tok</tspan></text>
+
+  <!-- Bottom workflow strip -->
+  <rect x="22" y="320" width="876" height="66" rx="6" fill="#191D28" stroke="#36415C" stroke-width="1.2"/>
+  <rect x="34" y="311" width="124" height="18" fill="#161922"/>
+  <text x="40" y="324" fill="#E6EDF3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="600"><tspan fill="#7BD88F">³</tspan>诊断与恢复流程</text>
+
+  <rect x="36" y="335" width="188" height="38" rx="5" fill="#212736" stroke="#2F384D"/>
+  <text x="48" y="351" fill="#7BD88F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">1. teri ctx &lt;ID&gt;</text>
+  <text x="48" y="366" fill="#9DA7B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11">2.8–6.9s 识别快照内残留载荷</text>
+
+  <text x="236" y="358" text-anchor="middle" fill="#7BD88F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">▸</text>
+
+  <rect x="248" y="335" width="204" height="38" rx="5" fill="#212736" stroke="#2F384D"/>
+  <text x="260" y="351" fill="#7BD88F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">2. teri slim &lt;ID&gt;</text>
+  <text x="260" y="366" fill="#9DA7B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11">2.7–4.0s 剥离二进制并注册索引</text>
+
+  <text x="464" y="358" text-anchor="middle" fill="#7BD88F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">▸</text>
+
+  <rect x="476" y="335" width="194" height="38" rx="5" fill="#212736" stroke="#2F384D"/>
+  <text x="488" y="351" fill="#7BD88F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700">3. 原生继续 / 压缩</text>
+  <text x="488" y="366" fill="#9DA7B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11">47–61s 一次通过，水位 14–15%</text>
+
+  <line x1="683" y1="337" x2="683" y2="371" stroke="#36415C" stroke-width="1" stroke-dasharray="3,3"/>
+
+  <rect x="696" y="335" width="188" height="38" rx="5" fill="#212736" stroke="#2F384D"/>
+  <text x="708" y="351" fill="#F59E56" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700">备选: teri pack &lt;ID&gt;</text>
+  <text x="708" y="366" fill="#9DA7B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11">2.8s 提炼 29k token 交接包</text>
+</svg>

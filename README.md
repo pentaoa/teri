@@ -17,6 +17,8 @@
   &nbsp;
   <img src="https://img.shields.io/badge/macOS-supported-20252B?style=flat-square" alt="macOS">
   &nbsp;
+  <img src="https://img.shields.io/badge/Windows-x86__64-20252B?style=flat-square" alt="Windows x86_64">
+  &nbsp;
   <img src="https://img.shields.io/badge/Rust-stable-20252B?style=flat-square" alt="Rust stable">
   &nbsp;
   <img src="https://img.shields.io/badge/TUI-Ratatui-FFA4A4?style=flat-square&amp;labelColor=20252B" alt="Ratatui TUI">
@@ -50,9 +52,9 @@
 
 ## 快速开始
 
-支持 Linux 和 macOS 的 x86_64、ARM64。可以搭配 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[Codex CLI](https://github.com/openai/codex)、[OpenCode](https://opencode.ai)、[Gemini CLI](https://geminicli.com/docs/cli/cli-reference/) 或 [Antigravity CLI](https://antigravity.google/docs/cli/conversations/) 使用。日常用法见 [使用说明](docs/使用说明.md)。
+支持 Linux、macOS（x86_64、ARM64）和 Windows（x86_64）。可以搭配 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[Codex CLI](https://github.com/openai/codex)、[OpenCode](https://opencode.ai)、[Gemini CLI](https://geminicli.com/docs/cli/cli-reference/) 或 [Antigravity CLI](https://antigravity.google/docs/cli/conversations/) 使用。日常用法见 [使用说明](docs/使用说明.md)。
 
-**直接安装**  从 [GitHub Releases](https://github.com/pentaoa/teri/releases/latest) 下载对应的 `.tar.gz` 和 `SHA256SUMS`。Linux 选 `unknown-linux-musl`，macOS 选 `apple-darwin`。Apple 芯片和其他 ARM64 机器选 `aarch64`，Intel 或 AMD 机器选 `x86_64`。核对 SHA-256 后解压，将其中的 `teri` 放到 PATH 里的目录，运行 `teri --version` 检查。
+**直接安装**  从 [GitHub Releases](https://github.com/pentaoa/teri/releases/latest) 下载对应的安装包和 `SHA256SUMS`。Linux 选 `unknown-linux-musl`（`.tar.gz`），macOS 选 `apple-darwin`（`.tar.gz`），Windows 选 `x86_64-pc-windows-msvc`（`.zip`）。Apple 芯片和其他 ARM64 机器选 `aarch64`，Intel 或 AMD 机器选 `x86_64`。核对 SHA-256 后解压，将其中的 `teri`（Windows 为 `teri.exe`）放到 PATH 里的目录，运行 `teri --version` 检查。Windows 下会自动识别 `.cmd` 命令包装与 Codex 桌面版内置的 `codex.exe`。
 
 **从源码安装**  需要 Rust 稳定版和 C 编译器。
 
@@ -100,11 +102,11 @@ cargo install --path . --locked
 | 功能 | 做什么 |
 | --- | --- |
 | **上下文水位** | 读取客户端自己记录的 token 用量（Claude 的 usage、Codex 的 `token_count`、OpenCode 的 tokens），在列表里显示占窗口的比例 |
-| **上下文分析** | 按 <kbd>i</kbd>：当前上下文由什么构成（工具输出、工具调用、思考、注入的指令…），按工具拆分，列出最大的几条，并提示能省下的（反复读同一个文件、超大输出） |
+| **上下文分析** | 按 <kbd>i</kbd>：当前上下文由什么构成（工具输出、工具调用、思考、图片与附件、注入的指令…），包括 Codex `compacted` 压缩快照里保留的历史记录；按工具拆分，列出最大的几条，并提示反复读取的文件、超大输出和残留的内联音画载荷 |
 | **压缩时间线** | 识别三家的原生压缩记录（Claude 的 `compact_boundary`、Codex 的 `compacted`、OpenCode 的 `compaction`），在全文里显示压缩前的 token 数和摘要 |
 | **交接包** | 包含钉住的内容、最近可读的原生摘要和后续对话摘录。预览显示估算的 token 数和摘录、截短的段数 |
 | **钉住消息** | 在全文里按 <kbd>p</kbd>，把当前消息加入交接包。压缩钩子也会使用钉住的内容 |
-| **瘦身后继续** | 复制出一个新会话，把超过 1.5k token 的工具输出换成一行说明，其余原样保留，然后原生继续；原会话不动（Claude、Codex） |
+| **瘦身后继续** | 流式复制出一个新会话，把超过 1.5k token 的工具输出和内联音频/图片二进制载荷（含 Codex `compacted` 快照内保留的记录）换成一行说明，其余对话与加密摘要原样保留，自动注册桌面索引后原生继续；原会话不动（Claude、Codex） |
 | **压缩策略** | 在项目菜单的「压缩策略…」里按项目或全局设置自动压缩开关和触发点。写配置前先备份 |
 | **统一压缩提示词** | Claude 和 OpenCode 的压缩钩子、Codex 的 `experimental_compact_prompt_file` 可共用 `~/.local/share/teri/compact-prompt.md` |
 | **压缩钩子** | 安装 `PreCompact` 和 `SessionStart(compact)` 钩子。压缩前完整归档并保存交接包作为检查点，压缩后补回钉住的内容、待办和改动列表 |
@@ -131,6 +133,20 @@ cargo install --path . --locked
 | 状态栏 | `statusLine` → `teri statusline` | 用 Codex 自带的 | — |
 
 </details>
+
+### 工程案例：多模态巨型会话瘦身与恢复
+
+在包含大量截图、立绘或音频切片的多模态长会话中，Codex 的每次远端压缩（`compacted` 记录）都会把保留下来的 `replacement_history`（与 `replacement_history_metadata` 一一对应）连同其中的 base64 `input_audio` / `input_image` 块整行落盘。经过几十次压缩后，单个 JSONL 会话文件会膨胀到数 GB，而最后一条活跃 `compacted` 快照本身仍可能携带数十到上百 MB 的二进制载荷。一旦上下文再次逼近窗口上限，每次发言前触发的远端预压缩都要通过 WebSocket 重传近百 MB 数据，极易陷入 300 秒流式超时死循环。
+
+<p align="center">
+  <img src="assets/case-slim.svg" alt="teri 多模态巨型会话瘦身与原生压缩恢复实测" width="100%">
+</p>
+
+上表对应两条真实多模态长会话的本地诊断与恢复实测：
+
+- **定位根因（`teri ctx`）** 跳过已被覆盖的历史旧快照，只解析最后一条活跃 `compacted` 快照与后续对话：在 2.26 GB 的会话 A（41 次压缩、3,675 次工具调用）中定位到单行 98.7 MB 的活跃快照（含 173 段内联音频/图片）；在 1.31 GB 的会话 B（31 次压缩）中定位到 38.7 MB 的活跃内联音画与 73k token 的脚本输出噪音。
+- **流式瘦身（`teri slim`）** 按行流式写出新会话（原文件不改），剥离内联音频/图片二进制块与超过 1.5k token 的大段工具输出，保留全部提问、短文本输出、远端加密摘要以及 `replacement_history_metadata` 的 1:1 长度对齐，并通过本机 `codex app-server` 注册到桌面索引。会话 A 的活跃快照从 **98.7 MB 降至 1.2 MB（-98.8%）**，耗时 4.0 秒；会话 B 全量二进制载荷清零，文件从 **1.31 GB 降至 137 MB（-89.8%）**，耗时 2.7 秒。
+- **原生压缩与备选交接** 瘦身副本恢复了轻量的上传体积，随后执行 Codex 原生压缩均一次通过（零重试）：会话 A 从 **245k / 258k（94%）降至 37k（14%）**，会话 B 从 **151k / 258k（58%）降至 40k（15%）**。若希望直接在全新线程或跨客户端继续，`teri pack` 也能在约 2.8 秒内从 GB 级原始日志提炼出约 **29k token** 的本地交接包。
 
 ## 会话与项目
 
@@ -282,6 +298,8 @@ teri prune --max-size 2G --days 30  # 以 2 GB 为目标，保护最近 30 天�
 | `~/.local/share/teri/marks.json` | 星标和备注 |
 | `~/.local/share/teri/events.jsonl` | 压缩钩子的运行记录（时间、会话、触发方式、压缩前用量、检查点路径、错误） |
 | `~/teri-exports/<项目>/` | 导出文件 |
+
+Windows 下 `~` 对应 `%USERPROFILE%`（默认数据目录为 `%USERPROFILE%\.local\share\teri`）。
 
 | 环境变量 | 作用 |
 | --- | --- |

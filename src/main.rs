@@ -65,6 +65,7 @@ fn main() {
     let cmd = argv.first().cloned().unwrap_or_default();
     // Keep Rust's broken-pipe handling where we write to a client via stdin.
     // A client closing its pipe must allow handoff to fall back to a file.
+    #[cfg(unix)]
     if !matches!(cmd.as_str(), "" | "open" | "brief") {
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
