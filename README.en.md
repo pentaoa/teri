@@ -139,7 +139,7 @@ Press `t` to hand off a session or `z` to save the handoff pack alone. Both open
 In long multimodal Codex sessions with frequent screenshots, artwork or audio clips, each server-side `compacted` record writes its retained `replacement_history` (paired 1:1 with `replacement_history_metadata`) onto a single JSONL line—inline base64 `input_audio` and `input_image` blocks included. Over dozens of compactions, the rollout file grows past multiple gigabytes while the final active `compacted` snapshot alone can still carry tens of megabytes of binary blobs. Once the thread nears the context limit again, pre-turn remote compaction must re-upload nearly 100 MB over WebSocket on every turn and gets trapped in 300-second stream timeouts.
 
 <p align="center">
-  <img src="assets/case-slim.en.svg" alt="teri multimodal multi-GB session slimming and compaction recovery" width="100%">
+  <img src="assets/case-slim.en.png" alt="teri multimodal multi-GB session slimming and compaction recovery" width="100%">
 </p>
 
 Measured locally on two multi-day multimodal Codex sessions:

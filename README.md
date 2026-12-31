@@ -139,7 +139,7 @@ cargo install --path . --locked
 在包含大量截图、立绘或音频切片的多模态长会话中，Codex 的每次远端压缩（`compacted` 记录）都会把保留下来的 `replacement_history`（与 `replacement_history_metadata` 一一对应）连同其中的 base64 `input_audio` / `input_image` 块整行落盘。经过几十次压缩后，单个 JSONL 会话文件会膨胀到数 GB，而最后一条活跃 `compacted` 快照本身仍可能携带数十到上百 MB 的二进制载荷。一旦上下文再次逼近窗口上限，每次发言前触发的远端预压缩都要通过 WebSocket 重传近百 MB 数据，极易陷入 300 秒流式超时死循环。
 
 <p align="center">
-  <img src="assets/case-slim.svg" alt="teri 多模态巨型会话瘦身与原生压缩恢复实测" width="100%">
+  <img src="assets/case-slim.png" alt="teri 多模态巨型会话瘦身与原生压缩恢复实测" width="100%">
 </p>
 
 上表对应两条真实多模态长会话的本地诊断与恢复实测：
