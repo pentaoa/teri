@@ -125,10 +125,12 @@ fn on_path(bin: &str) -> bool {
 /// when it can run headless, else whichever of claude / codex is installed.
 pub fn summarizer(from: Client) -> Option<Client> {
     if let Ok(v) = std::env::var("TERI_SUMMARIZER") {
-        return CLIENTS.into_iter().find(|c| c.key() == v.trim());
+        return [Client::Claude, Client::Codex]
+            .into_iter()
+            .find(|c| c.key() == v.trim());
     }
     let mut order = vec![from, Client::Claude, Client::Codex];
-    order.retain(|c| *c != Client::OpenCode);
+    order.retain(|c| matches!(c, Client::Claude | Client::Codex));
     order.into_iter().find(|c| on_path(&c.bin()))
 }
 
@@ -164,7 +166,7 @@ fn ask_model(who: Client, input: &str) -> R<String> {
             let _ = fs::remove_file(&f);
             t
         }
-        Client::OpenCode => return Err("OpenCode 不能用来生成摘要".into()),
+        _ => return Err(format!("{} 不能用来生成项目简报", who.label())),
     };
     Ok(out)
 }

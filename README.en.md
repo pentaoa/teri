@@ -5,11 +5,11 @@
 </p>
 
 <p align="center">
-  <strong>A local session keeper for Claude Code, Codex and OpenCode</strong>
+  <strong>Local sessions for Claude Code, Codex, OpenCode, Gemini CLI and Antigravity</strong>
 </p>
 
 <p align="center">
-  <code>teri</code> groups the native Claude Code, Codex and OpenCode sessions on your machine by project and shows them in a btop-style terminal UI. Browse with the arrow keys and press Enter to resume, hand off or export a session. Sessions whose files are gone stay recoverable from the archive.
+  <code>teri</code> groups local sessions by project in a btop-style terminal UI. Browse with the arrow keys and press Enter to resume, hand off or export a session. Archived sessions remain recoverable if the original files disappear.
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
   &nbsp;
   <img src="https://img.shields.io/badge/TUI-Ratatui-FFA4A4?style=flat-square&amp;labelColor=20252B" alt="Ratatui TUI">
   &nbsp;
-  <img src="https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20OpenCode-BADFDB?style=flat-square&amp;labelColor=20252B" alt="Claude Code / Codex / OpenCode">
+  <img src="https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20OpenCode%20%7C%20Gemini%20CLI%20%7C%20Antigravity-BADFDB?style=flat-square&amp;labelColor=20252B" alt="Claude Code / Codex / OpenCode / Gemini CLI / Antigravity">
   &nbsp;
   <img src="https://img.shields.io/badge/License-MIT-20252B?style=flat-square" alt="MIT License">
 </p>
@@ -50,7 +50,7 @@
 
 ## Quick start
 
-Use Linux or macOS on x86_64 or ARM64 with [Claude Code](https://docs.anthropic.com/en/docs/claude-code), the [Codex CLI](https://github.com/openai/codex) or [OpenCode](https://opencode.ai). See the [user guide](docs/usage.en.md) for daily use.
+Use Linux or macOS on x86_64 or ARM64 with [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex CLI](https://github.com/openai/codex), [OpenCode](https://opencode.ai), [Gemini CLI](https://geminicli.com/docs/cli/cli-reference/) or [Antigravity CLI](https://antigravity.google/docs/cli/conversations/). See the [user guide](docs/usage.en.md) for daily use.
 
 **Install a binary**  Download the appropriate `.tar.gz` and `SHA256SUMS` from [GitHub Releases](https://github.com/pentaoa/teri/releases/latest). Choose `unknown-linux-musl` for Linux or `apple-darwin` for macOS. Use `aarch64` for Apple silicon or other ARM64 systems and `x86_64` for Intel or AMD. Verify the SHA-256 checksum, extract the archive, place `teri` on your PATH and run `teri --version`.
 
@@ -64,20 +64,27 @@ cargo install --path . --locked
 
 Go to any project directory and type `teri`. teri adds the directory to its list, opens the UI and selects that project. A directory already on the list, or one inside a listed directory, is not added again. Each session goes to the deepest listed directory that contains its working directory.
 
-On the first run, a background thread scans every session on the machine and archives the sessions of listed projects. Later runs only process files that have changed.
+On the first run, teri scans local sessions in the background and archives Claude Code, Codex and OpenCode sessions in listed projects. Later runs archive only changed sessions.
 
 Run `teri --version` to see the installed version.
 
 > [!NOTE]
-> When you resume a session or start a new one, teri hands the terminal over to `claude`, `codex` or `opencode`. When that program exits, teri comes back to the same view and rescans. Press <kbd>q</kbd>, or <kbd>Esc</kbd> at the top level, to quit. Nothing keeps running afterwards.
+> When you resume a session or start a new one, teri hands the terminal over to the selected client. When that program exits, teri comes back to the same view and rescans. Press <kbd>q</kbd>, or <kbd>Esc</kbd> at the top level, to quit. Nothing keeps running afterwards.
+
+### Gemini CLI and Antigravity
+
+- Select a Gemini CLI (`GM`) or Antigravity CLI (`AG`) session and press `c` to run `gemini --resume <id>` or `agy --conversation <id>`. Antigravity App and IDE transcripts also carry the `AG` badge. Resume those sessions in their original app.
+- Install `gemini` or `agy` to make Gemini or Antigravity available in the session menu. Press Enter to choose a target. Once you confirm the preview, teri adds only a private directory containing this handoff pack to the target workspace. The client's permission settings still apply.
+- teri treats these records as read-only. You can search, export Markdown and hand off sessions with readable transcripts. Archiving and cleanup skip them. Rename, fork, copy, move, slim and raw export are unavailable.
+- Run `teri sessions --all` to find sessions without a linked project. Use `teri pack <id>` to save a handoff pack when a transcript is available. See [what teri reads](docs/usage.en.md#gemini-cli-and-antigravity).
 
 ## What it shows
 
 | View | Content |
 | --- | --- |
-| **Projects** | Listed directories, how many sessions each has, and archive state (● all archived / ◐ has new content) |
+| **Projects** | Listed directories, session counts and archive state (● up to date / ◐ new content / – read-only sessions only) |
 | **Activity** | A btop-style bar chart of messages per day for the selected project. Its width follows the window |
-| **Sessions** | `CL` / `CX` / `OC` badge, title, message count, context gauge (`▰▰▰▱▱ 72%`; ⟳n means the client compacted it n times), last update, storage (native data plus current archive) and archive state. Claude titles come from the custom title, then the AI title, then the first prompt; Codex titles come from the thread name |
+| **Sessions** | `CL` / `CX` / `OC` / `GM` / `AG` badge, title, message count, context gauge (`▰▰▰▱▱ 72%`; ⟳n means the client compacted it n times), last update, storage (native data plus current archive) and archive state. Claude titles come from the custom title, then the AI title, then the first prompt; Codex titles come from the thread name |
 | **Preview** | Model, branch, tool-call count, current context use, compaction count and the last few turns. The bottom border shows native size, archive size and total usage |
 | **Reader** | The whole conversation. Jump turn by turn and show or hide tool calls and their output. Native compactions show as a divider plus the summary. Press <kbd>p</kbd> to pin a message |
 | **Action menu** | Press Enter to resume, analyze context, hand off, slim, export, copy, move, archive, restore or delete a session |
@@ -88,7 +95,7 @@ Run `teri --version` to see the installed version.
 
 ## Context management
 
-Press `t` to hand off a session or `z` to save the handoff pack alone. Both open a preview first. Each client handles its own automatic compaction, which you can configure separately from the project menu.
+Press `t` to hand off a session or `z` to save the handoff pack alone. Both open a preview first. The project menu lets you configure automatic compaction for Claude Code, Codex and OpenCode.
 
 | Feature | What it does |
 | --- | --- |
@@ -98,7 +105,7 @@ Press `t` to hand off a session or `z` to save the handoff pack alone. Both open
 | **Handoff pack** | Includes pins, the latest readable native summary and excerpts from the conversation since then. The preview shows estimated tokens and counts of included and shortened text segments |
 | **Pins** | Press <kbd>p</kbd> in the reader to include the current message in the handoff pack. Compaction hooks also use your pins |
 | **Slim and continue** | Copies the session into a new one in which every tool output over 1.5k tokens becomes a one-line note, then resumes it natively. The original is untouched (Claude, Codex) |
-| **Compaction policy** | Project menu → "Compaction policy…": set auto-compaction on/off and its trigger point for all three clients, per project or globally. teri always backs a config file up before writing it |
+| **Compaction policy** | Open "Compaction policy…" in the project menu to set automatic compaction and its trigger point per project or globally. teri backs up the configuration before writing |
 | **Shared compaction prompt** | The Claude and OpenCode compaction hooks and Codex’s `experimental_compact_prompt_file` can share `~/.local/share/teri/compact-prompt.md` |
 | **Compaction hooks** | Install `PreCompact` and `SessionStart(compact)`. Before compaction, teri archives the session and saves a handoff pack as a checkpoint. Afterwards it restores pins, to-dos and changed file names |
 | **OpenCode compaction plugin** | Installs `.opencode/plugins/teri.js`, which uses OpenCode's native `compaction` hook: archive and checkpoint first, then hand the shared prompt, pins and working state to OpenCode's summarizer |
@@ -107,7 +114,7 @@ Press `t` to hand off a session or `z` to save the handoff pack alone. Both open
 | **Edit before handoff** | Press <kbd>e</kbd> in the preview. Save and exit the editor, check the changes and press Enter to confirm |
 | **Fork from any turn** | Press <kbd>f</kbd> in the reader to fork a new session that keeps everything up to that turn. OpenCode uses its own `session.fork`; at the last turn Claude uses `--fork-session` and Codex `codex fork`; mid-way, teri writes a truncated copy |
 | **Merge sessions** | Mark sessions with Space, press Enter and choose Merge. teri uses the same excerpt rules for each conversation and splits the budget across them |
-| **Cross-client handoff** | The original stays intact. Codex prefers its local app-server. Claude and OpenCode use a file. The pack body stays out of command-line arguments |
+| **Cross-client handoff** | The original stays intact. Codex prefers its local app-server. Other clients use a file. The pack body stays out of command-line arguments |
 
 <details>
 <summary>Compaction settings across clients</summary>
@@ -143,8 +150,8 @@ Press `t` to hand off a session or `z` to save the handoff pack alone. Both open
 
 | Action | What it does |
 | --- | --- |
-| **Resume this session** | Native resume with `claude --resume <id>`, `codex resume <id>` or `opencode --session <id>`, started in the session's original working directory |
-| **Continue in Codex** | Open a new Codex session in the project directory. You can also choose Claude or OpenCode from the menu |
+| **Resume this session** | Start `claude --resume <id>`, `codex resume <id>`, `opencode --session <id>`, `gemini --resume <id>` or `agy --conversation <id>` in the session's original working directory |
+| **Continue in Codex** | Open a new Codex session in the project directory. You can also choose another target from the menu |
 | **Start a new session in the same client** | Start over with the handoff pack in the original client |
 | **Context analysis** | See "Context management" above |
 | **Slim and continue** | Makes a slimmed copy and resumes it; the original is untouched |
@@ -153,7 +160,7 @@ Press `t` to hand off a session or `z` to save the handoff pack alone. Both open
 | **Subagent sessions** | Shown when the session has any; read-only |
 | **Merge the marked sessions** | Shown when two or more sessions are marked with Space |
 | **Export** | Markdown (conversation only), Markdown (with tool calls and output), raw JSONL (for OpenCode, JSON that `opencode session import` accepts), or the handoff pack. Secrets are masked first |
-| **Copy / move to another project** | Rewrites the project paths inside the session and gives it a new session id, so you can resume it natively from the target directory. Move is copy, then archive and delete the original. Not available for OpenCode sessions yet |
+| **Copy / move to another project** | Available for Claude and Codex. Copying rewrites project paths and assigns a new session ID. Moving also archives and deletes the original |
 | **Archive now / restore from archive** | gzip archive with a SHA-256 record. Restore checks the hash and never overwrites a file that is already there. OpenCode sessions are restored with `opencode session import` |
 | **Delete** | Archives first and deletes only after checking the archive matches the file (OpenCode uses `opencode session delete`). You can still restore it later |
 
@@ -183,7 +190,7 @@ The arrow keys, <kbd>Enter</kbd> and <kbd>Esc</kbd> are enough for everything. L
 | Projects | → or l | Open the project's sessions |
 | Sessions | → or l | Open the reader |
 | Sessions / reader | ← or h | Go back one level |
-| Projects | Enter | Project menu: sessions, new Claude / Codex / OpenCode session, archive all, auto-archive on or off, compaction policy, project memory, storage usage, remove from list |
+| Projects | Enter | Project menu: sessions, new session, archive all, auto-archive on or off, compaction policy, project memory, storage usage, remove from list |
 | Sessions | Enter | Session action menu |
 | Menu | ↑ ↓ / Enter or → / Esc or ← | Choose / run or open a submenu / go back. Keys 1–9 jump to that item |
 | Confirm dialog | ← → / Enter / Esc | Switch between Cancel and the action / run it / cancel. Cancel is selected by default |
@@ -233,6 +240,7 @@ The arrow keys, <kbd>Enter</kbd> and <kbd>Esc</kbd> are enough for everything. L
 | `teri ls` | Projects, session counts, sessions waiting to be archived, and last activity |
 | `teri sessions [dir] --sort size` | List native, archived and total storage for each session, largest first, including separate rows for child sessions |
 | `teri sessions [dir]` | List a project's sessions: archive state, client, id, messages, last update, size, title |
+| `teri sessions --all` | List all discovered sessions, including those without a linked project |
 | `teri archive [--all] [--quiet]` | Archive sessions with new content in the current project, or in all projects. For append-only logs only the new part is compressed |
 | `teri ctx <session-id>` | Context analysis: usage, make-up, largest items, possible savings, compaction history |
 | `teri pack <id>...` | Save a handoff pack and print its path. Pass multiple session IDs to combine them in one file |
@@ -280,6 +288,9 @@ teri prune --max-size 2G --days 30  # target 2 GB and keep the last 30 days
 | `TERI_HOME` | Use a different data directory |
 | `TERI_EXPORT_DIR` | Use a different export directory |
 | `TERI_CLAUDE_BIN` / `TERI_CODEX_BIN` / `TERI_OPENCODE_BIN` | The `claude` / `codex` / `opencode` program to launch |
+| `TERI_GEMINI_BIN` / `TERI_ANTIGRAVITY_BIN` | Path to the `gemini` / `agy` executable |
+| `TERI_GEMINI_HOME` / `GEMINI_CLI_HOME` | The first points directly to `.gemini` and takes precedence. The second points to its parent, which defaults to your home directory |
+| `TERI_ANTIGRAVITY_HOME` | Scan only this Antigravity CLI data directory, e.g. `~/.gemini/antigravity-cli`. By default teri also scans the App and IDE |
 | `TERI_OPENCODE_DB` | The OpenCode database; defaults to `$XDG_DATA_HOME/opencode/opencode.db` |
 | `CLAUDE_CONFIG_DIR` / `CODEX_HOME` | Same meaning as in Claude Code and Codex; teri reads sessions from there |
 | `TERI_SUMMARIZER` | Select `claude` or `codex` to generate project briefs |
@@ -298,10 +309,11 @@ flowchart LR
     A[Claude Code<br/>~/.claude/projects] --> C[Parallel scan<br/>size + mtime cache]
     B[Codex<br/>~/.codex/sessions] --> C
     O[OpenCode<br/>opencode.db read-only] --> C
+    R[Gemini CLI / Antigravity<br/>read-only records] --> D
     C --> D[Group by cwd into projects]
     E[Archive index<br/>archive/*.json] --> D
     D --> F[Ratatui UI]
-    F -->|resume / new session| G[claude / codex / opencode]
+    F -->|resume / new session| G[claude / codex / opencode / gemini / agy]
     F -->|hand off| H[Handoff pack]
     F -->|archive / restore| E
 ```
@@ -319,6 +331,8 @@ src/tui.rs                     UI: panels, menus, reader, background jobs
 src/model.rs                   Project list, session scan and cache, archive and restore
 src/ops.rs                     Reading, export, handoff packs, copy and move, delete, launch commands
 src/opencode.rs                OpenCode: read-only SQLite, JSONL export, import / delete
+src/gemini.rs                  Gemini CLI session logs and project matching
+src/antigravity.rs             Antigravity session index and transcripts
 src/context.rs                 Unified event stream, context usage and breakdown, compaction history and working state
 src/pack.rs                    Handoff packs and the shared compaction prompt
 src/pins.rs                    Pinned messages
@@ -326,7 +340,7 @@ src/policy.rs                  Reading and writing each client's compaction sett
 src/hook.rs                    Compaction hooks: snapshot, checkpoint, re-inject; Claude status line
 src/memory.rs                  Project brief generation, AGENTS.md updates and the CLAUDE.md import
 src/marks.rs                   Stars and notes
-src/parse.rs                   Claude / Codex / OpenCode native records → role, kind, text
+src/parse.rs                   Client records → role, kind, text
 src/util.rs                    Time, atomic writes, secret masking, UUIDs
 ```
 

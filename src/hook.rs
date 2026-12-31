@@ -23,6 +23,9 @@ pub fn run(event: &str, client: &str) -> R<()> {
         .into_iter()
         .find(|c| c.key() == client)
         .unwrap_or(Client::Claude);
+    if c.read_only() {
+        return Ok(());
+    }
     let res = match event {
         "pre-compact" => pre_compact(c, &v),
         "session-start" => session_start(c, &v),

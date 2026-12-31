@@ -54,7 +54,7 @@ pub fn usage(reg: &Registry, project: usize, all: &[Session]) -> Vec<String> {
             human_size(archives)
         ),
         "≈ 表示 OpenCode 消息和内容的估算大小。".into(),
-        "会话列表按 b 切换排序，按 d 归档后删除原生会话。".into(),
+        "会话列表按 b 切换排序，可管理的会话按 d 归档后删除。".into(),
     ]);
     lines
 }
@@ -74,6 +74,8 @@ fn plan<'a>(
 ) -> Plan<'a> {
     let mut live: Vec<_> = all
         .iter()
+        // Read-only histories must never cause other clients to lose sessions.
+        .filter(|s| !s.client.read_only())
         .filter(|s| s.path.is_some() && reg.find(&s.meta.cwd).is_some_and(|i| project.is_none_or(|p| p == i)))
         .collect();
     let total = live.iter().map(|s| s.size).sum();
@@ -146,7 +148,7 @@ pub fn run(args: &Args) -> R<()> {
             human_size(max),
             human_size(plan.remaining)
         );
-        println!("归档另占空间。OpenCode 按消息和内容估算，实际磁盘用量可能不同。");
+        println!("只读会话不计入清理上限。归档另占空间。OpenCode 按消息和内容估算，实际磁盘用量可能不同。");
         if plan.remaining > max {
             println!("受时间条件、缺失时间记录或 OpenCode 子会话限制，无法降至上限。");
         }

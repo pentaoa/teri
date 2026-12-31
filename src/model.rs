@@ -20,9 +20,17 @@ pub enum Client {
     Codex,
     #[serde(rename = "opencode")]
     OpenCode,
+    Gemini,
+    Antigravity,
 }
 
-pub const CLIENTS: [Client; 3] = [Client::Claude, Client::Codex, Client::OpenCode];
+pub const CLIENTS: [Client; 5] = [
+    Client::Claude,
+    Client::Codex,
+    Client::OpenCode,
+    Client::Gemini,
+    Client::Antigravity,
+];
 
 impl Client {
     pub fn key(self) -> &'static str {
@@ -30,6 +38,8 @@ impl Client {
             Client::Claude => "claude",
             Client::Codex => "codex",
             Client::OpenCode => "opencode",
+            Client::Gemini => "gemini",
+            Client::Antigravity => "antigravity",
         }
     }
     pub fn label(self) -> &'static str {
@@ -37,6 +47,8 @@ impl Client {
             Client::Claude => "Claude",
             Client::Codex => "Codex",
             Client::OpenCode => "OpenCode",
+            Client::Gemini => "Gemini",
+            Client::Antigravity => "Antigravity",
         }
     }
     /// Default target for a cross-product handoff.
@@ -44,19 +56,47 @@ impl Client {
         match self {
             Client::Claude => Client::Codex,
             Client::Codex | Client::OpenCode => Client::Claude,
+            Client::Gemini | Client::Antigravity => CLIENTS
+                .into_iter()
+                .find(|&c| c != self && c.installed())
+                .unwrap_or(Client::Codex),
         }
     }
     /// Whether teri can copy / move this client's sessions between projects.
     pub fn can_copy(self) -> bool {
-        self != Client::OpenCode
+        matches!(self, Client::Claude | Client::Codex)
+    }
+    /// Google clients own their indexes and storage. Never mutate their history files.
+    pub fn read_only(self) -> bool {
+        matches!(self, Client::Gemini | Client::Antigravity)
+    }
+    pub fn installed(self) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = self.bin();
+        let executable = |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+        if bin.contains('/') {
+            return executable(Path::new(&bin));
+        }
+        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|dir| executable(&dir.join(&bin))))
     }
     pub fn bin(self) -> String {
         let (var, def) = match self {
             Client::Claude => ("TERI_CLAUDE_BIN", "claude"),
             Client::Codex => ("TERI_CODEX_BIN", "codex"),
             Client::OpenCode => ("TERI_OPENCODE_BIN", "opencode"),
+            Client::Gemini => ("TERI_GEMINI_BIN", "gemini"),
+            Client::Antigravity => ("TERI_ANTIGRAVITY_BIN", "agy"),
         };
-        std::env::var(var).unwrap_or_else(|_| def.into())
+        std::env::var(var)
+            .ok()
+            .or_else(|| {
+                if self == Client::Antigravity {
+                    std::env::var("TERI_AGY_BIN").ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| def.into())
     }
 }
 
@@ -266,6 +306,13 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn has_transcript(&self) -> bool {
+        self.client != Client::Antigravity || self.meta.msgs > 0
+    }
+    pub fn can_resume(&self) -> bool {
+        self.path.is_some() && (self.client != Client::Antigravity || crate::antigravity::cli_session(self))
+    }
+
     /// An archive-only session retains the original length for restore metadata.
     /// Only live data and the current gzip payload contribute to this figure.
     pub fn storage_bytes(&self) -> u64 {
@@ -324,6 +371,16 @@ impl Session {
     }
     /// Open the session's JSONL, from the native file or from the archive.
     pub fn reader(&self) -> R<Box<dyn BufRead>> {
+        if !self.has_transcript() {
+            return Err("Antigravity 没有可读的对话正文，请在原客户端继续".into());
+        }
+        if self.client == Client::Gemini {
+            let path = self.path.as_deref().ok_or("找不到 Gemini 会话文件")?;
+            return Ok(Box::new(io::Cursor::new(crate::gemini::jsonl(path)?)));
+        }
+        if self.client == Client::Antigravity {
+            return open_native(self.path.as_deref().ok_or("找不到 Antigravity 会话日志")?);
+        }
         if self.client == Client::OpenCode && self.path.is_some() {
             let data = crate::opencode::jsonl(&self.meta.id)?;
             return Ok(Box::new(io::Cursor::new(data)));
@@ -392,6 +449,8 @@ struct CacheEnt {
 struct Cache {
     v: u32,
     files: HashMap<String, CacheEnt>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    gemini: HashMap<PathBuf, crate::gemini::Cached>,
 }
 const CACHE_V: u32 = 6;
 
@@ -399,7 +458,7 @@ fn cache_path() -> PathBuf {
     data_dir().join("index-cache.json")
 }
 
-fn mtime_ms(m: &fs::Metadata) -> i64 {
+pub(crate) fn mtime_ms(m: &fs::Metadata) -> i64 {
     m.modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -485,10 +544,12 @@ pub fn scan() -> Vec<Session> {
     if cache.v != CACHE_V {
         cache = Cache {
             v: CACHE_V,
-            files: HashMap::new(),
+            ..Cache::default()
         };
     }
-    let files = list_native();
+    let mut files = list_native();
+    let antigravity = crate::antigravity::Index::discover();
+    files.extend(antigravity.transcripts().map(|p| (Client::Antigravity, p)));
     let mut todo: Vec<Todo> = vec![];
     let mut out: Vec<Option<Session>> = vec![None; files.len()];
     for (i, (c, p)) in files.iter().enumerate() {
@@ -560,6 +621,7 @@ pub fn scan() -> Vec<Session> {
     let mut nc = Cache {
         v: CACHE_V,
         files: HashMap::new(),
+        gemini: cache.gemini,
     };
     for s in &sessions {
         if let Some(p) = &s.path {
@@ -574,10 +636,12 @@ pub fn scan() -> Vec<Session> {
             );
         }
     }
+    sessions.extend(crate::gemini::scan(&mut nc.gemini));
     let _ = mkdir_private(&data_dir());
     let _ = write_json(&cache_path(), &nc);
     // OpenCode lives in SQLite; its aggregate query is fast enough to run every time
     sessions.extend(crate::opencode::scan());
+    antigravity.enrich(&mut sessions);
     sessions.retain(|s| valid_id(&s.meta.id));
 
     // archive state
@@ -715,6 +779,9 @@ const META_LIM: Limits = Limits {
 };
 
 pub fn read_meta(c: Client, p: &Path, titles: &HashMap<String, String>) -> R<Meta> {
+    if c == Client::Antigravity {
+        return crate::antigravity::meta(p);
+    }
     read_meta_from(c, p, open_native(p)?, titles)
 }
 
@@ -853,7 +920,7 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
                     }
                 }
             }
-            Client::OpenCode => {}
+            Client::OpenCode | Client::Gemini | Client::Antigravity => {}
             Client::Codex => {
                 let pt = payload_type(l);
                 let t = if (l.contains("\"type\":\"session_meta\"") || l.contains("\"type\": \"session_meta\""))
@@ -987,7 +1054,7 @@ fn read_meta_from(c: Client, p: &Path, mut r: impl BufRead, titles: &HashMap<Str
     let native = match c {
         Client::Claude => [custom_title, ai_title].into_iter().find(|t| !t.trim().is_empty()),
         Client::Codex => titles.get(&m.id).filter(|t| !t.trim().is_empty()).cloned(),
-        Client::OpenCode => None,
+        Client::OpenCode | Client::Gemini | Client::Antigravity => None,
     };
     m.named = native.is_some();
     m.title = native.unwrap_or_else(|| {
@@ -1017,7 +1084,7 @@ pub struct ArchMeta {
     pub meta: Meta,
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !matches!(id, "" | "." | "..") && !id.contains(['/', '\0'])
 }
 
@@ -1033,7 +1100,7 @@ fn archive_meta_file(c: Client, id: &str) -> PathBuf {
 
 pub fn archive_index() -> HashMap<(Client, String), ArchMeta> {
     let mut m = HashMap::new();
-    for c in CLIENTS {
+    for c in CLIENTS.into_iter().filter(|c| !c.read_only()) {
         if let Ok(rd) = fs::read_dir(archive_root().join(c.key())) {
             for e in rd.flatten() {
                 let p = e.path();
@@ -1077,7 +1144,7 @@ pub fn archive_bytes() -> u64 {
 /// Copy the native file into the archive (gzip, fsync, atomic rename).
 /// Returns Ok(false) when the archive is already current.
 pub fn archive(s: &Session) -> R<bool> {
-    if s.path.is_none() || s.arch == Arch::Current {
+    if s.client.read_only() || s.path.is_none() || s.arch == Arch::Current {
         return Ok(false);
     }
     let _guard = archive_lock(s)?;
@@ -1088,6 +1155,9 @@ pub fn archive(s: &Session) -> R<bool> {
 // Background archiving, hooks and manual cleanup may overlap. Keep the
 // archive and its metadata together until the source has been removed.
 fn archive_lock(s: &Session) -> R<fs::File> {
+    if s.client.read_only() {
+        return Err(format!("{} 的原生记录为只读", s.client.label()));
+    }
     if !valid_id(&s.meta.id) {
         return Err("无效的会话 ID".into());
     }

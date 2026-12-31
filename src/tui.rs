@@ -43,12 +43,16 @@ const RED: Color = Color::Rgb(237, 135, 150);
 const MAGENTA: Color = Color::Rgb(198, 160, 246);
 const USER: Color = Color::Rgb(138, 173, 244);
 const OPENCODE: Color = Color::Rgb(183, 189, 248);
+const GEMINI: Color = Color::Rgb(128, 199, 255);
+const ANTIGRAVITY: Color = Color::Rgb(244, 166, 205);
 
 fn client_color(c: Client) -> Color {
     match c {
         Client::Claude => CLAUDE,
         Client::Codex => CODEX,
         Client::OpenCode => OPENCODE,
+        Client::Gemini => GEMINI,
+        Client::Antigravity => ANTIGRAVITY,
     }
 }
 
@@ -57,6 +61,8 @@ fn badge(c: Client) -> Span<'static> {
         Client::Claude => " CL ",
         Client::Codex => " CX ",
         Client::OpenCode => " OC ",
+        Client::Gemini => " GM ",
+        Client::Antigravity => " AG ",
     };
     Span::styled(
         t,
@@ -65,6 +71,17 @@ fn badge(c: Client) -> Span<'static> {
             .bg(client_color(c))
             .add_modifier(Modifier::BOLD),
     )
+}
+
+/// Keep the original launch shortcuts available, even on a machine without the binaries.
+fn launch_clients() -> impl Iterator<Item = Client> {
+    CLIENTS
+        .into_iter()
+        .filter(|c| !matches!(c, Client::Gemini | Client::Antigravity) || c.installed())
+}
+
+fn needs_archive(s: &Session) -> bool {
+    !s.client.read_only() && s.path.is_some() && s.arch != Arch::Current
 }
 
 fn arch_glyph(a: Arch) -> Span<'static> {
@@ -319,6 +336,55 @@ enum Act {
     BriefWrite(String),
     LinkClaude,
     Close,
+}
+
+const NO_TRANSCRIPT: &str = "仅有会话信息，暂无可读正文";
+const READ_ONLY: &str = "teri 对此客户端的会话只读";
+
+fn resume_blocker(s: &Session) -> Option<&'static str> {
+    if s.arch == Arch::Only {
+        Some("先从归档恢复")
+    } else if !s.can_resume() {
+        Some("请在原客户端继续")
+    } else if s.client.read_only() && !s.client.installed() {
+        Some(if s.client == Client::Gemini {
+            "未找到 gemini 命令"
+        } else {
+            "未找到 agy 命令"
+        })
+    } else {
+        None
+    }
+}
+
+impl Act {
+    /// Apply the same source restrictions to menu actions and keyboard shortcuts.
+    fn unavailable(&self, s: &Session) -> Option<&'static str> {
+        match self {
+            Self::Archive
+            | Self::Restore
+            | Self::Delete
+            | Self::DoDelete(_)
+            | Self::RenameAsk
+            | Self::CopyMenu
+            | Self::MoveMenu
+            | Self::CopyTo(_)
+            | Self::MoveTo(_)
+            | Self::Slim
+            | Self::DoSlim
+            | Self::Export(ExportKind::Raw)
+                if s.client.read_only() =>
+            {
+                Some(READ_ONLY)
+            }
+            Self::View | Self::Continue(_) | Self::PackOnly | Self::Analyze | Self::ExportMenu | Self::Export(_)
+                if !s.has_transcript() =>
+            {
+                Some(NO_TRANSCRIPT)
+            }
+            _ => None,
+        }
+    }
 }
 
 struct Item {
@@ -611,7 +677,7 @@ impl App {
             {
                 continue;
             }
-            if s.meta.user_msgs == 0 && s.arch != Arch::Only {
+            if s.meta.user_msgs == 0 && s.arch != Arch::Only && s.client != Client::Antigravity {
                 continue;
             }
             if s.meta.cwd.is_empty() {
@@ -621,11 +687,12 @@ impl App {
             if !f.is_empty() {
                 let mk = self.marks.get(&s.key());
                 let hay = format!(
-                    "{} {} {} {} {} {}",
+                    "{} {} {} {} {} {} {}",
                     s.meta.title,
                     s.meta.id,
                     s.client.key(),
-                    s.meta.model.clone().unwrap_or_default(),
+                    if s.client == Client::Antigravity { "agy" } else { "" },
+                    s.meta.model.as_deref().unwrap_or_default(),
                     if mk.is_some_and(|m| m.star) { "★" } else { "" },
                     mk.map(|m| m.note.as_str()).unwrap_or("")
                 )
@@ -814,12 +881,13 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(pi, _)| project.is_none_or(|p| p == *pi))
-            .flat_map(|(_, l)| l.iter().map(|&i| self.all[i].clone()))
-            .filter(|s| s.path.is_some() && s.arch != Arch::Current)
+            .flat_map(|(_, l)| l.iter().map(|&i| &self.all[i]))
+            .filter(|s| needs_archive(s))
+            .cloned()
             .collect();
         if todo.is_empty() {
             if !quiet {
-                self.say("全部会话都已归档，没有新内容", true);
+                self.say("没有需要归档的新内容", true);
             }
             return;
         }
@@ -858,6 +926,9 @@ impl App {
     }
 
     fn open_viewer_at(&mut self, s: Session, tools: bool, jump: Option<usize>) {
+        if !s.has_transcript() {
+            return self.say(NO_TRANSCRIPT, false);
+        }
         match ops::messages(&s, tools) {
             Ok(msgs) => {
                 self.viewer = Some(Viewer {
@@ -886,6 +957,7 @@ impl App {
     fn session_menu(&mut self) {
         let Some(s) = self.cur_session().cloned() else { return };
         let only = s.arch == Arch::Only;
+        let resume = resume_blocker(&s);
         let others = self.reg.projects.len() > 1;
         let copy_hint = |h: &'static str| {
             if s.client.can_copy() {
@@ -896,19 +968,24 @@ impl App {
         };
         let mut items = vec![
             Item {
-                enabled: !only,
+                enabled: resume.is_none(),
                 ..item(
                     "▶",
                     format!("继续这个会话（{}）", s.client.label()),
-                    if only {
-                        "先从归档恢复".to_string()
-                    } else {
-                        "原生恢复".to_string()
-                    },
+                    resume.unwrap_or("原生恢复"),
                     Act::Resume,
                 )
             },
-            item("≡", "查看全文", "→  p 钉住  f 分叉", Act::View),
+            item(
+                "≡",
+                "查看全文",
+                if s.client.read_only() {
+                    "→  p 钉住"
+                } else {
+                    "→  p 钉住  f 分叉"
+                },
+                Act::View,
+            ),
             item("◔", "上下文分析", "构成、压缩记录、能省下的", Act::Analyze),
         ];
         let starred = self.marks.get(&s.key()).is_some_and(|m| m.star);
@@ -927,23 +1004,29 @@ impl App {
             );
         }
         // one handoff entry per other product, the default target first
-        let mut targets: Vec<Client> = CLIENTS.into_iter().filter(|c| *c != s.client).collect();
-        targets.sort_by_key(|c| *c != s.client.other());
-        for c in targets {
-            items.push(item(
-                "⇄",
-                format!("转到 {} 继续", c.label()),
-                "跨产品交接",
-                Act::Continue(c),
-            ));
+        if s.has_transcript() {
+            let default = s.client.other();
+            let mut targets: Vec<Client> = launch_clients().collect();
+            targets.sort_by_key(|&c| (c == s.client, c != default));
+            for c in targets {
+                items.push(if c == s.client {
+                    item(
+                        "↻",
+                        format!("在 {} 新会话里继续", c.label()),
+                        "带上交接包",
+                        Act::Continue(c),
+                    )
+                } else {
+                    item(
+                        "⇄",
+                        format!("转到 {} 继续", c.label()),
+                        if c == default { "t" } else { "跨产品交接" },
+                        Act::Continue(c),
+                    )
+                });
+            }
         }
         items.extend([
-            item(
-                "↻",
-                format!("在 {} 新会话里继续", s.client.label()),
-                "带上交接包",
-                Act::Continue(s.client),
-            ),
             Item {
                 enabled: !only && s.client != Client::OpenCode,
                 ..item(
@@ -961,7 +1044,16 @@ impl App {
             item("✐", "改名…", "写回客户端自己的标题", Act::RenameAsk),
             item("★", if starred { "取消星标" } else { "加星标" }, "s", Act::Star),
             item("✎", "备注…", "只存在 teri 里", Act::NoteAsk),
-            item("⇩", "导出…", "Markdown / JSONL", Act::ExportMenu),
+            item(
+                "⇩",
+                "导出…",
+                if s.client.read_only() {
+                    "Markdown / 交接包"
+                } else {
+                    "Markdown / JSONL"
+                },
+                Act::ExportMenu,
+            ),
             Item {
                 enabled: others && s.client.can_copy(),
                 ..item("⧉", "复制到其他项目…", copy_hint("保留原会话"), Act::CopyMenu)
@@ -985,35 +1077,43 @@ impl App {
             });
             items.push(item("✕", "删除", "先归档再删", Act::Delete));
         }
-        let title = format!("{}：{}", s.client.label(), fit(&s.title(), 40));
+        items.retain(|it| it.act.unavailable(&s).is_none());
+        let status = if !s.has_transcript() {
+            "（仅会话信息）"
+        } else if s.client.read_only() {
+            "（只读）"
+        } else {
+            ""
+        };
+        let title = format!("{}{status}：{}", s.client.label(), fit(&s.title(), 40));
         self.modals.push(Modal::Menu { title, items, sel: 0 });
     }
 
     fn project_menu(&mut self) {
         let Some(p) = self.cur_project().cloned() else { return };
         let auto = self.reg.auto_archive;
-        let items = vec![
-            item("≡", "查看会话", "→", Act::ProjSessions),
-            item("+", "新建 Claude 会话", "在项目目录启动", Act::ProjNew(Client::Claude)),
-            item("+", "新建 Codex 会话", "在项目目录启动", Act::ProjNew(Client::Codex)),
+        let mut items = vec![item("≡", "查看会话", "→", Act::ProjSessions)];
+        items.extend(launch_clients().map(|c| {
             item(
                 "+",
-                "新建 OpenCode 会话",
+                format!("新建 {} 会话", c.label()),
                 "在项目目录启动",
-                Act::ProjNew(Client::OpenCode),
-            ),
-            item("▣", "归档全部会话", "只处理有新内容的", Act::ProjArchiveAll),
+                Act::ProjNew(c),
+            )
+        }));
+        items.extend([
+            item("▣", "归档全部会话", "跳过只读和已归档会话", Act::ProjArchiveAll),
             item(
                 "⚙",
                 format!("自动归档：{}", if auto { "开" } else { "关" }),
                 "启动 teri 时归档有新内容的会话",
                 Act::ProjAutoArchive,
             ),
-            item("⚙", "压缩策略…", "三家的自动压缩、提示词、钩子", Act::Policy),
+            item("⚙", "压缩策略…", "Claude / Codex / OpenCode", Act::Policy),
             item("☰", "项目记忆…", "AGENTS.md / CLAUDE.md、项目简报", Act::MemoryMenu),
             item("▤", "空间用量…", "按客户端查看会话大小和归档占用", Act::Storage),
             item("✕", "移出管理名单", "不删除任何文件", Act::ProjRemove),
-        ];
+        ]);
         self.modals.push(Modal::Menu {
             title: p.name.clone(),
             items,
@@ -1056,6 +1156,9 @@ impl App {
 
     fn act(&mut self, a: Act) {
         let sess = self.cur_session().cloned();
+        if let Some(reason) = sess.as_ref().and_then(|s| a.unavailable(s)) {
+            return self.say(reason, false);
+        }
         let proj = self.cur_project().cloned();
         let proj_dir = proj.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| ".".into());
         match a {
@@ -1072,6 +1175,9 @@ impl App {
             Act::Resume => {
                 let Some(s) = sess else { return };
                 self.modals.clear();
+                if let Some(reason) = resume_blocker(&s) {
+                    return self.say(reason, false);
+                }
                 if let Err(e) = ops::prepare_resume(&s) {
                     self.say(e, false);
                     return;
@@ -1116,6 +1222,9 @@ impl App {
                 let Some(s) = self.all.iter().find(|s| s.key() == key).cloned() else {
                     return;
                 };
+                if s.client.read_only() {
+                    return self.say(READ_ONLY, false);
+                }
                 match ops::fork_at(&s, turns, &proj_dir) {
                     Ok((c, what)) => {
                         self.viewer = None;
@@ -1274,7 +1383,7 @@ impl App {
             }
             Act::MergeMenu => {
                 let mut items = vec![item("✎", "只生成合并交接包", "", Act::Merge(None))];
-                for c in CLIENTS {
+                for c in launch_clients() {
                     items.push(item(
                         "⇄",
                         format!("在 {} 新会话里继续", c.label()),
@@ -1297,6 +1406,10 @@ impl App {
                     .cloned()
                     .collect();
                 let n = list.len();
+                if n < 2 || n != self.marked.len() || list.iter().any(|s| !s.has_transcript()) {
+                    self.marked.clear();
+                    return self.say("会话已变更，请重新选择有正文的会话", false);
+                }
                 self.busy = Some(format!("合并 {n} 个会话…"));
                 let tx = self.tx.clone();
                 let dir = proj_dir.clone();
@@ -1382,10 +1495,11 @@ impl App {
                 self.run_cmd(c, String::new());
             }
             Act::ExportMenu => {
-                let c = sess.as_ref().map(|s| s.client).unwrap_or(Client::Claude);
+                let Some(s) = sess else { return };
                 let items = [ExportKind::Chat, ExportKind::Full, ExportKind::Raw, ExportKind::Pack]
                     .into_iter()
-                    .map(|k| item("⇩", k.label_for(c), "", Act::Export(k)))
+                    .filter(|&k| Act::Export(k).unavailable(&s).is_none())
+                    .map(|k| item("⇩", k.label_for(s.client), "", Act::Export(k)))
                     .collect();
                 let title = format!("导出到 {}", tilde(&ops::exports_dir(&proj_dir).display().to_string()));
                 self.modals.push(Modal::Menu { title, items, sel: 0 });
@@ -1517,8 +1631,11 @@ impl App {
                 }
                 self.modals.pop();
                 self.project_menu();
-                if let Some(Modal::Menu { sel, .. }) = self.modals.last_mut() {
-                    *sel = 5;
+                if let Some(Modal::Menu { items, sel, .. }) = self.modals.last_mut() {
+                    *sel = items
+                        .iter()
+                        .position(|i| matches!(i.act, Act::ProjAutoArchive))
+                        .unwrap_or(0);
                 }
             }
             Act::ProjRemove => {
@@ -1649,8 +1766,8 @@ impl App {
             title.clear();
         }
         let path = match edited {
-            Some(x) => x,
-            None => match pack::write(&s, p) {
+            Some(x) if !target.is_some_and(Client::read_only) => x,
+            _ => match pack::write_for(&s, p, target) {
                 Ok(x) => x,
                 Err(e) => return self.say(format!("写入交接包失败：{e}"), false),
             },
@@ -1856,7 +1973,11 @@ impl App {
                 busy: false,
             }),
             KeyCode::Char(' ') if self.focus == Focus::Sessions => {
-                if let Some(k) = self.cur_session().map(|s| s.key()) {
+                if let Some(s) = self.cur_session() {
+                    if !s.has_transcript() {
+                        return self.say(NO_TRANSCRIPT, false);
+                    }
+                    let k = s.key();
                     if !self.marked.remove(&k) {
                         self.marked.insert(k);
                     }
@@ -1951,6 +2072,9 @@ impl App {
                             let Some(s) = self.all.iter().find(|s| s.key() == key).cloned() else {
                                 return;
                             };
+                            if s.client.read_only() {
+                                return self.say(READ_ONLY, false);
+                            }
                             match ops::rename(&s, &v) {
                                 Ok(()) => {
                                     self.say(format!("已改名：{v}"), true);
@@ -2005,8 +2129,10 @@ impl App {
                     std::thread::spawn(move || {
                         let which: Vec<usize> = (0..all.len())
                             .filter(|&i| {
-                                reg.find(&all[i].meta.cwd)
-                                    .is_some_and(|pi| root.as_ref().is_none_or(|r| *r == reg.projects[pi].path))
+                                all[i].has_transcript()
+                                    && reg
+                                        .find(&all[i].meta.cwd)
+                                        .is_some_and(|pi| root.as_ref().is_none_or(|r| *r == reg.projects[pi].path))
                             })
                             .collect();
                         let hs = ops::search(&all, &which, &q, 200);
@@ -2154,8 +2280,11 @@ impl App {
                 }
             }
             KeyCode::Char('f') => {
+                if v.client.read_only() {
+                    return self.say(READ_ONLY, false);
+                }
                 let i = v.current();
-                let turns = v.msgs[..=i.min(v.msgs.len().saturating_sub(1))]
+                let turns = v.msgs[..(i + 1).min(v.msgs.len())]
                     .iter()
                     .filter(|m| m.is_user())
                     .count();
@@ -2198,6 +2327,15 @@ impl App {
                 }
             }
             KeyCode::Enter => {
+                // A full-text hit can belong to a different client than the selected row.
+                let key = v.sess.clone();
+                if self.cur_session().is_none_or(|s| s.key() != key) {
+                    let Some(row) = self.cur_list().iter().position(|&i| self.all[i].key() == key) else {
+                        return self.say("该会话不在当前列表中，请返回列表重新选择", false);
+                    };
+                    self.sstate.select(Some(row));
+                }
+                self.focus = Focus::Sessions;
                 self.viewer = None;
                 self.session_menu();
             }
@@ -2296,13 +2434,7 @@ impl App {
             .map(|(i, p)| {
                 let list = self.lists.get(i);
                 let n = list.map(|l| l.len()).unwrap_or(0);
-                let pending = list
-                    .map(|l| {
-                        l.iter()
-                            .filter(|&&j| matches!(self.all[j].arch, Arch::Stale | Arch::None))
-                            .count()
-                    })
-                    .unwrap_or(0);
+                let pending = list.is_some_and(|l| l.iter().any(|&j| needs_archive(&self.all[j])));
                 let cnt = if self.scanned { format!("{n}") } else { "…".into() };
                 let name = fit(&p.name, inner_w.saturating_sub(cnt.len() + 3));
                 let pad = inner_w.saturating_sub(str_width(&name) + cnt.len() + 1);
@@ -2311,8 +2443,10 @@ impl App {
                     Span::raw(" ".repeat(pad)),
                 ];
                 l1.push(Span::styled(cnt, Style::new().fg(ACCENT)));
-                let dot = if pending > 0 {
+                let dot = if pending {
                     Span::styled("◐", Style::new().fg(YELLOW))
+                } else if list.is_some_and(|l| !l.is_empty() && l.iter().all(|&j| self.all[j].client.read_only())) {
+                    Span::styled("–", Style::new().fg(MUTED))
                 } else {
                     Span::styled("●", Style::new().fg(GREEN))
                 };
@@ -2386,7 +2520,7 @@ impl App {
             } else if self.reg.projects.is_empty() {
                 ""
             } else {
-                "这个项目下还没有 Claude / Codex / OpenCode 会话"
+                "这个项目下还没有会话"
             };
             f.render_widget(
                 Paragraph::new(vec![Line::default(), Line::styled(msg, Style::new().fg(MUTED))])
@@ -2442,8 +2576,15 @@ impl App {
                         Line::from(sp)
                     }),
                     Cell::from(
-                        Line::from(Span::styled(format!("{}", s.meta.msgs), Style::new().fg(ACCENT)))
-                            .alignment(Alignment::Right),
+                        Line::from(Span::styled(
+                            if s.has_transcript() {
+                                s.meta.msgs.to_string()
+                            } else {
+                                "–".into()
+                            },
+                            Style::new().fg(ACCENT),
+                        ))
+                        .alignment(Alignment::Right),
                     ),
                     {
                         let (g, c) = gauge(s, 5);
@@ -2466,7 +2607,11 @@ impl App {
                         ))
                         .alignment(Alignment::Right),
                     ),
-                    Cell::from(arch_glyph(s.arch)),
+                    Cell::from(if s.client.read_only() {
+                        Span::styled("–", Style::new().fg(MUTED))
+                    } else {
+                        arch_glyph(s.arch)
+                    }),
                 ];
                 Row::new(
                     cells
@@ -2474,7 +2619,7 @@ impl App {
                         .zip(columns)
                         .filter_map(|(cell, (_, _, show))| show.then_some(cell)),
                 )
-                // patch only the row background, so the CL/CX badge keeps its own colour
+                // Patch only the row background so each client badge keeps its own colour.
                 .style(if sel == Some(start + ri) {
                     Style::new().bg(sel_bg)
                 } else {
@@ -2532,16 +2677,21 @@ impl App {
             Span::styled(s.client.label(), Style::new().fg(client_color(s.client)).bold()),
             Span::styled(format!(" {} ", s.short_id()), Style::new().fg(TEXT)),
         ];
+        if s.client.read_only() {
+            t.push(Span::styled("只读", Style::new().fg(MUTED)));
+        }
         if let Some(m) = &s.meta.model {
             t.push(Span::styled(format!("  {m}"), Style::new().fg(MUTED)));
         }
         if let Some(b) = &s.meta.branch {
             t.push(Span::styled(format!("  ⎇ {b}"), Style::new().fg(MUTED)));
         }
-        t.push(Span::styled(
-            format!("  {} 次工具", s.meta.tools),
-            Style::new().fg(MUTED),
-        ));
+        if s.has_transcript() {
+            t.push(Span::styled(
+                format!("  {} 次工具", s.meta.tools),
+                Style::new().fg(MUTED),
+            ));
+        }
         if s.meta.ctx > 0 {
             let w = context::window_for(s.client, s.meta.window, s.meta.max_ctx);
             let (_, c) = gauge(s, 1);
@@ -2556,8 +2706,10 @@ impl App {
                 Style::new().fg(MAGENTA),
             ));
         }
-        t.push(arch_glyph(s.arch));
-        t.push(Span::styled(format!(" {}", arch_text(s.arch)), Style::new().fg(MUTED)));
+        if !s.client.read_only() {
+            t.push(arch_glyph(s.arch));
+            t.push(Span::styled(format!(" {}", arch_text(s.arch)), Style::new().fg(MUTED)));
+        }
         let mut sizes = s.storage_breakdown();
         if str_width(&sizes) + 4 > a.width as usize {
             // The total is already in the table above.
@@ -2584,6 +2736,14 @@ impl App {
         } else {
             inner
         };
+        if !s.has_transcript() {
+            self.preview.deselect();
+            f.render_widget(
+                Paragraph::new(Line::styled(NO_TRANSCRIPT, Style::new().fg(MUTED))),
+                inner,
+            );
+            return;
+        }
         let Some(lines) = self.preview.get(index, s, inner.width) else {
             f.render_widget(
                 Paragraph::new(Line::styled("  读取预览…", Style::new().fg(MUTED))),
@@ -2703,18 +2863,19 @@ impl App {
                 Modal::Text { .. } => vec![("↑↓", "滚动"), ("PgUp/PgDn", "翻页"), ("Esc", "关闭")],
                 _ => vec![("↑↓", "选择"), ("⏎/→", "确定"), ("Esc/←", "返回")],
             }
-        } else if self.viewer.is_some() {
-            vec![
+        } else if let Some(v) = &self.viewer {
+            let mut keys = vec![
                 ("↑↓", "滚动"),
                 ("←→", "上/下一轮提问"),
                 ("PgUp/PgDn", "翻页"),
                 ("t", "工具调用"),
                 ("p", "钉住"),
-                ("f", "从这里分叉"),
-                ("n/N", "下/上一条"),
-                ("⏎", "操作"),
-                ("Esc", "返回"),
-            ]
+            ];
+            if !v.client.read_only() {
+                keys.push(("f", "从这里分叉"));
+            }
+            keys.extend([("n/N", "下/上一条"), ("⏎", "操作"), ("Esc", "返回")]);
+            keys
         } else if self.filtering {
             vec![("输入", "过滤"), ("⏎", "完成"), ("Esc", "清除")]
         } else {
@@ -2729,7 +2890,11 @@ impl App {
                 ],
                 Focus::Sessions => vec![
                     ("↑↓", "选择"),
-                    ("→", "全文"),
+                    match self.cur_session() {
+                        Some(s) if !s.has_transcript() && s.can_resume() => ("c", "继续"),
+                        Some(s) if !s.has_transcript() => ("s", "星标"),
+                        _ => ("→", "全文"),
+                    },
                     ("⏎", "操作"),
                     ("←", "项目"),
                     ("b", if self.by_size { "按时间" } else { "按占用" }),
@@ -3332,12 +3497,28 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
                 .unwrap_or(20)
                 .max(str_width(title) + 8)
                 .max(36);
-            let r = centered(area, w as u16 + 2, items.len() as u16 + 2);
+            let r = centered(
+                area,
+                w as u16 + 2,
+                items.len().saturating_add(2).min(u16::MAX as usize) as u16,
+            );
             f.render_widget(Clear, r);
-            let b = modal_block(title);
+            let mut b = modal_block(title);
             let inner = b.inner(r);
+            let h = inner.height as usize;
+            let start = window_start(items.len(), h, *sel, sel.saturating_sub(h / 2));
+            if h < items.len() {
+                b = b.title_bottom(Line::styled(
+                    format!(" ↑↓ {}/{} ", *sel + 1, items.len()),
+                    Style::new().fg(ACCENT),
+                ));
+            }
             f.render_widget(b, r);
-            f.render_widget(Paragraph::new(menu_lines(items, *sel, inner.width as usize)), inner);
+            let visible = &items[start..(start + h).min(items.len())];
+            f.render_widget(
+                Paragraph::new(menu_lines(visible, *sel - start, inner.width as usize)),
+                inner,
+            );
         }
         Modal::Info {
             title,
@@ -3366,7 +3547,8 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
                 .collect();
             out.push(Line::default());
             out.extend(menu_lines(actions, *sel, inner.width as usize));
-            f.render_widget(Paragraph::new(out), inner);
+            let top = (lines.len() + 2 + *sel).saturating_sub(inner.height as usize);
+            f.render_widget(Paragraph::new(out).scroll((top as u16, 0)), inner);
         }
         Modal::Confirm {
             title, body, yes, sel, ..
@@ -3411,7 +3593,7 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
                 ("⏎", "打开操作菜单（继续、交接、导出、归档…）"),
                 ("Esc", "返回 / 关闭 / 退出"),
                 ("", ""),
-                ("/", "搜索会话标题和 ID"),
+                ("/", "按标题、ID、客户端或备注搜索"),
                 ("b", "会话列表按磁盘占用降序排列，再按恢复最近更新"),
                 ("c", "继续选中的会话"),
                 ("t", "转到另一个产品继续"),
@@ -3419,7 +3601,7 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
                 ("i", "上下文分析"),
                 ("p", "全文里钉住当前消息，交接时保留"),
                 ("f", "全文里：从当前这一轮分叉出新会话"),
-                ("S", "全文搜索本项目所有会话"),
+                ("S", "搜索本项目中可读取的会话正文"),
                 ("s", "加 / 取消星标（搜索 ★ 只看星标）"),
                 ("空格", "会话列表里多选，再从菜单合并交接"),
                 ("e", "导出"),
@@ -3431,6 +3613,7 @@ fn draw_modal(f: &mut Frame, m: &mut Modal, area: Rect) {
                 ("", ""),
                 ("●", "已归档    ◐ 有新内容未归档"),
                 ("○", "未归档    ◌ 原文件已不在，仅剩归档"),
+                ("–", "只读会话，不参与归档"),
                 ("▰▱", "上下文用量    ⟳n 已原生压缩 n 次"),
             ];
             let r = centered(area, 60, rows.len() as u16 + 2);
@@ -3557,6 +3740,171 @@ mod storage_tests {
         ];
         app.rebuild();
         app
+    }
+
+    fn menu_items(app: &App) -> &[Item] {
+        let Some(Modal::Menu { items, .. }) = app.modals.last() else {
+            panic!("expected menu");
+        };
+        items
+    }
+
+    fn screen_text(term: &Terminal<TestBackend>) -> String {
+        // Wide glyphs occupy a second blank cell in the test backend.
+        term.backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol().trim())
+            .collect()
+    }
+
+    #[test]
+    fn launch_and_handoff_menus_offer_the_same_clients() {
+        let mut app = app();
+        app.project_menu();
+        let launched: Vec<_> = menu_items(&app)
+            .iter()
+            .filter_map(|it| match it.act {
+                Act::ProjNew(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert!(launched.starts_with(&[Client::Claude, Client::Codex, Client::OpenCode]));
+        for client in [Client::Gemini, Client::Antigravity] {
+            assert_eq!(launched.contains(&client), client.installed());
+        }
+        app.session_menu();
+        let targets: Vec<_> = menu_items(&app)
+            .iter()
+            .filter_map(|it| match it.act {
+                Act::Continue(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(targets.first(), Some(&Client::Codex));
+        assert_eq!(targets.len(), launched.len());
+        assert!(launched.iter().all(|c| targets.contains(c)));
+        app.act(Act::MergeMenu);
+        for client in launched {
+            assert!(menu_items(&app)
+                .iter()
+                .any(|it| matches!(it.act, Act::Merge(Some(c)) if c == client)));
+        }
+    }
+
+    #[test]
+    fn read_only_sessions_support_handoff_and_safe_exports() {
+        for client in [Client::Gemini, Client::Antigravity] {
+            let mut app = app();
+            app.all[0].client = client;
+            app.all[0].meta.msgs = 2;
+            app.filter = client.label().to_string();
+            app.rebuild();
+            assert_eq!(app.cur_list(), &[0]);
+            assert!(!needs_archive(&app.all[0]));
+            app.session_menu();
+            let items = menu_items(&app);
+            assert!(items.iter().any(|it| matches!(it.act, Act::Continue(Client::Codex))));
+            assert!(items.iter().any(|it| matches!(it.act, Act::PackOnly)));
+            assert!(!items.iter().any(|it| matches!(
+                it.act,
+                Act::Delete | Act::Restore | Act::Archive | Act::MoveMenu | Act::CopyMenu | Act::Slim | Act::RenameAsk
+            )));
+            app.act(Act::ExportMenu);
+            let exports = menu_items(&app);
+            assert!(exports.iter().any(|it| matches!(it.act, Act::Export(ExportKind::Chat))));
+            assert!(!exports.iter().any(|it| matches!(it.act, Act::Export(ExportKind::Raw))));
+            app.modals.clear();
+            for key in [KeyCode::Char('a'), KeyCode::Char('d'), KeyCode::Delete] {
+                app.key(KeyEvent::new(key, KeyModifiers::NONE));
+                assert_eq!(app.toast.take().unwrap().text, READ_ONLY);
+                assert!(app.modals.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn actions_from_a_search_hit_use_the_viewed_sessions_permissions() {
+        let mut app = app();
+        app.all[1].client = Client::Gemini;
+        app.viewer = Some(Viewer {
+            sess: app.all[1].key(),
+            client: Client::Gemini,
+            title: String::new(),
+            tools: false,
+            msgs: vec![],
+            lines: vec![],
+            users: vec![],
+            starts: vec![],
+            pinned: HashSet::new(),
+            width: 0,
+            scroll: 0,
+            height: 20,
+            anchor: None,
+            jump: None,
+        });
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert_eq!(app.toast.take().unwrap().text, READ_ONLY);
+        assert!(app.modals.is_empty());
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.cur_session().unwrap().client, Client::Gemini);
+        assert!(!menu_items(&app).iter().any(|it| matches!(it.act, Act::Delete)));
+    }
+
+    #[test]
+    fn metadata_only_antigravity_keeps_only_native_cli_resume_and_local_marks() {
+        let mut app = app();
+        app.all[0].client = Client::Antigravity;
+        app.all[0].meta.user_msgs = 0;
+        app.all[0].meta.msgs = 0;
+        app.filter = "agy".into();
+        app.rebuild();
+        assert_eq!(app.cur_list(), &[0]);
+        assert!(app.cur_session().is_some_and(|s| !s.has_transcript()));
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(screen_text(&term).contains(NO_TRANSCRIPT));
+        assert!(!app.preview.pending());
+        for key in ['t', 'z', 'e', 'i', ' '] {
+            app.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+            assert_eq!(app.toast.take().unwrap().text, NO_TRANSCRIPT);
+            assert!(app.modals.is_empty());
+        }
+        assert!(app.marked.is_empty());
+        for (root, cli) in [
+            ("antigravity", false),
+            ("antigravity-ide", false),
+            ("antigravity-cli", true),
+        ] {
+            app.all[0].path = Some(PathBuf::from(format!(
+                "/__teri_test__/.gemini/{root}/conversations/newest.pb"
+            )));
+            let cli = cli && Client::Antigravity.installed();
+            app.session_menu();
+            let items = menu_items(&app);
+            assert!(items
+                .iter()
+                .all(|it| matches!(it.act, Act::Resume | Act::Star | Act::NoteAsk)));
+            assert!(items
+                .iter()
+                .any(|it| matches!(it.act, Act::Resume) && it.enabled == cli));
+            app.modals.clear();
+            app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+            assert_eq!(app.pending.take().is_some(), cli);
+        }
+    }
+
+    #[test]
+    fn small_terminal_menu_follows_the_selection() {
+        let mut app = app();
+        app.session_menu();
+        let mut term = Terminal::new(TestBackend::new(70, 12)).unwrap();
+        for (key, expected) in [(KeyCode::End, "先归档再删"), (KeyCode::Home, "继续这个会话")] {
+            app.key(KeyEvent::new(key, KeyModifiers::NONE));
+            term.draw(|f| app.draw(f)).unwrap();
+            assert!(screen_text(&term).contains(expected), "missing {expected}");
+        }
     }
 
     #[test]

@@ -131,6 +131,7 @@ pub fn load(s: &Session) -> R<Doc> {
 
 pub fn from_reader(c: Client, r: Box<dyn BufRead>) -> R<Doc> {
     let mut d = Doc::default();
+    let mut pending = Vec::new();
     for l in r.split(b'\n').map_while(Result::ok) {
         if l.is_empty() {
             continue;
@@ -141,7 +142,24 @@ pub fn from_reader(c: Client, r: Box<dyn BufRead>) -> R<Doc> {
         match c {
             Client::Claude => claude_line(&v, &mut d),
             Client::Codex => codex_line(&v, &mut d),
-            Client::OpenCode => opencode_line(&v, &mut d),
+            Client::OpenCode | Client::Gemini => opencode_line(&v, &mut d),
+            Client::Antigravity => {
+                if matches!(v["type"].as_str(), Some("PLANNER_RESPONSE" | "USER_INPUT")) {
+                    pending.clear();
+                }
+                for mut event in crate::antigravity::events(&v) {
+                    if event["part"]["type"] == "tool" {
+                        pending.push(event["part"]["id"].clone());
+                    } else if event["kind"] == "tool_output" {
+                        // Don't attribute an unlabelled parallel result to the last call.
+                        if !event["call_id"].is_string() && pending.len() == 1 {
+                            event["call_id"] = pending[0].clone();
+                        }
+                        pending.retain(|id| *id != event["call_id"]);
+                    }
+                    opencode_line(&event, &mut d);
+                }
+            }
         }
     }
     Ok(d)
@@ -477,8 +495,9 @@ fn opencode_line(v: &Value, d: &mut Doc) {
                 v["time"].as_i64(),
             );
             r.err = v["error"].as_bool() == Some(true);
-            // pair with the call just emitted
-            if let Some(c) = d.evs.iter().rev().find(|e| e.k == K::Call) {
+            if let Some(id) = v.get("call_id") {
+                r.id = id.as_str().unwrap_or_default().to_owned();
+            } else if let Some(c) = d.evs.iter().rev().find(|e| e.k == K::Call) {
                 r.id = c.id.clone();
             }
             d.evs.push(r);

@@ -5,11 +5,11 @@
 </p>
 
 <p align="center">
-  <strong>Claude Code、Codex 与 OpenCode 的本地会话管家</strong>
+  <strong>Claude Code、Codex、OpenCode、Gemini CLI 与 Antigravity 的本地会话管家</strong>
 </p>
 
 <p align="center">
-  <code>teri</code> 按项目收拢 Claude Code、Codex 和 OpenCode 的原生会话，放进一个 btop 风格的终端界面。用方向键浏览，按回车可以继续、交接或导出会话。原文件丢了，也能从归档找回。
+  <code>teri</code> 在 btop 风格的终端界面里按项目整理会话。用方向键浏览，按回车可以继续、交接或导出会话。已归档的会话丢了原文件也能找回。
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
   &nbsp;
   <img src="https://img.shields.io/badge/TUI-Ratatui-FFA4A4?style=flat-square&amp;labelColor=20252B" alt="Ratatui TUI">
   &nbsp;
-  <img src="https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20OpenCode-BADFDB?style=flat-square&amp;labelColor=20252B" alt="Claude Code / Codex / OpenCode">
+  <img src="https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20OpenCode%20%7C%20Gemini%20CLI%20%7C%20Antigravity-BADFDB?style=flat-square&amp;labelColor=20252B" alt="Claude Code / Codex / OpenCode / Gemini CLI / Antigravity">
   &nbsp;
   <img src="https://img.shields.io/badge/License-MIT-20252B?style=flat-square" alt="MIT License">
 </p>
@@ -50,7 +50,7 @@
 
 ## 快速开始
 
-支持 Linux 和 macOS 的 x86_64、ARM64。需要至少一个能正常使用的 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[Codex CLI](https://github.com/openai/codex) 或 [OpenCode](https://opencode.ai)。日常用法见 [使用说明](docs/使用说明.md)。
+支持 Linux 和 macOS 的 x86_64、ARM64。可以搭配 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[Codex CLI](https://github.com/openai/codex)、[OpenCode](https://opencode.ai)、[Gemini CLI](https://geminicli.com/docs/cli/cli-reference/) 或 [Antigravity CLI](https://antigravity.google/docs/cli/conversations/) 使用。日常用法见 [使用说明](docs/使用说明.md)。
 
 **直接安装**  从 [GitHub Releases](https://github.com/pentaoa/teri/releases/latest) 下载对应的 `.tar.gz` 和 `SHA256SUMS`。Linux 选 `unknown-linux-musl`，macOS 选 `apple-darwin`。Apple 芯片和其他 ARM64 机器选 `aarch64`，Intel 或 AMD 机器选 `x86_64`。核对 SHA-256 后解压，将其中的 `teri` 放到 PATH 里的目录，运行 `teri --version` 检查。
 
@@ -64,20 +64,27 @@ cargo install --path . --locked
 
 进入任意项目目录，输入 `teri`：这个目录会加入管理名单，同时打开界面，并选中这个项目。已经在名单里的目录（包括它的子目录）不会重复加入。会话按记录里的工作目录归到项目，取包含它的最深一层已管理目录。
 
-第一次打开时，teri 会在后台扫描本机所有会话，并把已管理项目的会话归档一遍。之后再打开，只处理有变化的文件。
+首次打开时，teri 在后台扫描本机会话，自动归档已管理项目中的 Claude Code、Codex 和 OpenCode 会话。之后只归档有变化的会话。
 
 运行 `teri --version` 可查看已安装版本。
 
 > [!NOTE]
-> 继续会话或开新会话时，teri 会先把终端交给 `claude` / `codex` / `opencode`，等它们退出后再回到原来的界面，并重新扫描。按 <kbd>q</kbd> 或在最外层按 <kbd>Esc</kbd> 退出，不留任何进程。
+> 继续会话或开新会话时，teri 会先把终端交给对应客户端，等它退出后再回到原来的界面，并重新扫描。按 <kbd>q</kbd> 或在最外层按 <kbd>Esc</kbd> 退出，不留任何进程。
+
+### Gemini CLI 和 Antigravity
+
+- 选中 Gemini CLI（`GM`）或 Antigravity CLI（`AG`）会话，按 `c` 运行 `gemini --resume <id>` 或 `agy --conversation <id>`。Antigravity App 和 IDE 的记录也标为 `AG`，请在原应用中继续。
+- 安装 `gemini` 或 `agy` 后，按回车可选「转到 Gemini 继续」或「转到 Antigravity 继续」。确认预览后，teri 只把本次交接包所在的独立目录加入目标工作区。文件访问仍按客户端的权限设置处理。
+- teri 对这两类记录只读。有正文就能搜索、导出 Markdown 和交接。归档和清理会跳过它们，改名、分叉、复制、移动、瘦身和原始格式导出也不可用。
+- 找不到会话时，用 `teri sessions --all` 查看未关联项目的记录。有正文的会话可用 `teri pack <ID>` 生成交接包。详见[读取范围](docs/使用说明.md#gemini-cli-和-antigravity)。
 
 ## 显示内容
 
 | 视图 | 内容 |
 | --- | --- |
-| **项目** | 已管理的目录、会话数，以及归档状态（● 全部已归档 / ◐ 有新内容） |
+| **项目** | 已管理目录、会话数和归档状态（● 无待归档会话 / ◐ 有新内容 / – 只有只读会话） |
 | **活动** | btop 风格的柱状图，显示所选项目近 N 天每天的消息数，宽度随窗口自适应 |
-| **会话** | `CL` / `CX` / `OC` 标签、标题、消息数、上下文水位（`▰▰▰▱▱ 72%`，⟳n 表示已原生压缩 n 次）、最近更新、占用（原生数据加当前归档）和归档状态；Claude 标题依次取自定义标题、AI 标题、第一条提问，Codex 标题取线程名，OpenCode 标题取会话标题 |
+| **会话** | `CL` / `CX` / `OC` / `GM` / `AG` 标签、标题、消息数、上下文水位（`▰▰▰▱▱ 72%`，⟳n 表示已原生压缩 n 次）、最近更新、占用（原生数据加当前归档）和归档状态；Claude 标题依次取自定义标题、AI 标题、第一条提问，Codex 标题取线程名，OpenCode 标题取会话标题 |
 | **预览** | 所选会话的模型、分支、工具调用次数、当前上下文用量和压缩次数，以及最近几轮对话。底边列出原生、归档和合计大小 |
 | **全文** | 完整对话，按轮跳转，可切换是否显示工具调用和输出；原生压缩显示为分隔线和摘要；按 <kbd>p</kbd> 钉住消息 |
 | **操作菜单** | 按回车可以继续会话、分析上下文、交接、瘦身、导出、复制、移动、归档、恢复或删除会话 |
@@ -88,7 +95,7 @@ cargo install --path . --locked
 
 ## 上下文管理
 
-用 `t` 交接会话，用 `z` 只生成交接包。两种操作都会先打开预览。自动压缩由各客户端执行，可以在项目菜单里单独配置。
+用 `t` 交接会话，用 `z` 只生成交接包。两种操作都会先打开预览。项目菜单可以配置 Claude Code、Codex 和 OpenCode 的自动压缩。
 
 | 功能 | 做什么 |
 | --- | --- |
@@ -98,7 +105,7 @@ cargo install --path . --locked
 | **交接包** | 包含钉住的内容、最近可读的原生摘要和后续对话摘录。预览显示估算的 token 数和摘录、截短的段数 |
 | **钉住消息** | 在全文里按 <kbd>p</kbd>，把当前消息加入交接包。压缩钩子也会使用钉住的内容 |
 | **瘦身后继续** | 复制出一个新会话，把超过 1.5k token 的工具输出换成一行说明，其余原样保留，然后原生继续；原会话不动（Claude、Codex） |
-| **压缩策略** | 项目菜单 →「压缩策略…」：按项目或全局，统一设置三家的自动压缩开关和触发点；写配置前一定备份 |
+| **压缩策略** | 在项目菜单的「压缩策略…」里按项目或全局设置自动压缩开关和触发点。写配置前先备份 |
 | **统一压缩提示词** | Claude 和 OpenCode 的压缩钩子、Codex 的 `experimental_compact_prompt_file` 可共用 `~/.local/share/teri/compact-prompt.md` |
 | **压缩钩子** | 安装 `PreCompact` 和 `SessionStart(compact)` 钩子。压缩前完整归档并保存交接包作为检查点，压缩后补回钉住的内容、待办和改动列表 |
 | **OpenCode 压缩插件** | 一键安装 `.opencode/plugins/teri.js`，用 OpenCode 原生的 `compaction` 钩子：压缩前归档、留检查点，并把统一提示词、钉住的内容和工作状态交给 OpenCode 的摘要模型 |
@@ -107,7 +114,7 @@ cargo install --path . --locked
 | **交接前修改** | 预览里按 <kbd>e</kbd> 编辑，保存退出后核对内容，再按回车确认 |
 | **从任意一轮分叉** | 全文里按 <kbd>f</kbd>：保留到当前这一轮，分出一个新会话继续。OpenCode 用自己的 `session.fork`；在最后一轮分叉时 Claude 用 `--fork-session`、Codex 用 `codex fork`；中途分叉时 teri 复制出截断的新会话 |
 | **合并会话** | 在会话列表用空格多选，按回车选择合并。每个会话按相同规则摘录对话，共用交接包预算 |
-| **跨客户端交接** | 原会话保留。Codex 优先通过本机 app-server 加载交接包，Claude 和 OpenCode 使用文件。交接包正文不经过命令行参数 |
+| **跨客户端交接** | 原会话保留。Codex 优先通过本机 app-server 加载交接包，其他客户端使用文件。交接包正文不经过命令行参数 |
 
 <details>
 <summary>三家压缩设置对照</summary>
@@ -143,8 +150,8 @@ cargo install --path . --locked
 
 | 操作 | 做什么 |
 | --- | --- |
-| **继续这个会话** | 原生恢复：`claude --resume <id>` / `codex resume <id>` / `opencode --session <id>`，在会话原来的工作目录里启动 |
-| **转到 Codex 继续** | 在项目目录打开新的 Codex 会话。也可以从菜单选 Claude 或 OpenCode |
+| **继续这个会话** | 在原工作目录里启动 `claude --resume <id>`、`codex resume <id>`、`opencode --session <id>`、`gemini --resume <id>` 或 `agy --conversation <id>` |
+| **转到 Codex 继续** | 在项目目录打开新的 Codex 会话。也可以从菜单选择其他目标客户端 |
 | **同客户端开新会话** | 带着交接包在原客户端重新开始 |
 | **上下文分析** | 见上文「上下文管理」 |
 | **瘦身后继续** | 生成瘦身副本并在其中继续，原会话不动 |
@@ -153,7 +160,7 @@ cargo install --path . --locked
 | **子代理会话** | 有子代理时出现，只读查看 |
 | **合并已选的会话** | 用空格选了两个以上会话时出现 |
 | **导出** | 选择纯对话 Markdown、带工具记录的 Markdown、原始 JSONL（OpenCode 为可导入的 JSON）或交接包。导出前会遮盖可识别的密钥 |
-| **复制 / 移动到其他项目** | 改写会话里的项目路径并分配新的会话 ID，之后可以在目标目录里原生继续；移动 = 复制 + 原会话归档后删除。OpenCode 会话暂不支持 |
+| **复制 / 移动到其他项目** | 仅支持 Claude 和 Codex。复制会改写项目路径并分配新的会话 ID。移动还会归档并删除原会话 |
 | **立即归档 / 从归档恢复** | gzip 归档，记录 SHA-256；恢复时校验，原位置已有文件就不覆盖。OpenCode 会话通过 `opencode session import` 恢复 |
 | **删除** | 先完整归档，确认归档和原文件一致后才删除（OpenCode 用 `opencode session delete`）；之后仍可以恢复 |
 
@@ -183,7 +190,7 @@ cargo install --path . --locked
 | 项目 | → 或 l | 进入该项目的会话列表 |
 | 会话 | → 或 l | 打开全文 |
 | 会话 / 全文 | ← 或 h | 回到上一层 |
-| 项目 | Enter | 项目菜单：查看会话、新建 Claude / Codex / OpenCode 会话、归档全部、自动归档开关、压缩策略、项目记忆、空间用量、移出名单 |
+| 项目 | Enter | 项目菜单：查看会话、新建会话、归档全部、自动归档开关、压缩策略、项目记忆、空间用量、移出名单 |
 | 会话 | Enter | 会话操作菜单 |
 | 菜单 | ↑ ↓ / Enter 或 → / Esc 或 ← | 选择 / 执行或进入子菜单 / 返回；数字键 1–9 直接跳到对应项 |
 | 确认框 | ← → / Enter / Esc | 在「取消」和「确定」之间切换 / 执行 / 取消；默认停在「取消」 |
@@ -233,6 +240,7 @@ cargo install --path . --locked
 | `teri ls` | 项目、会话数、待归档数和最近活动 |
 | `teri sessions [目录] --sort size` | 按磁盘占用从大到小列出每条会话的原生、归档和合计大小，子会话单列 |
 | `teri sessions [目录]` | 列出项目下的会话：归档状态、客户端、ID、消息数、更新时间、大小、标题 |
+| `teri sessions --all` | 列出本机发现的会话，包括未关联项目的记录 |
 | `teri archive [--all] [--quiet]` | 归档当前项目（或全部项目）里有新内容的会话；只追加的会话只压缩新增部分 |
 | `teri ctx <会话ID>` | 上下文分析：用量、构成、最大的几条、能省下的、压缩记录 |
 | `teri pack <ID>...` | 生成交接包并打印路径。传入多个会话 ID 时合并为一个文件 |
@@ -280,6 +288,9 @@ teri prune --max-size 2G --days 30  # 以 2 GB 为目标，保护最近 30 天�
 | `TERI_HOME` | 改变数据目录 |
 | `TERI_EXPORT_DIR` | 改变导出目录 |
 | `TERI_CLAUDE_BIN` / `TERI_CODEX_BIN` / `TERI_OPENCODE_BIN` | 指定启动的 `claude` / `codex` / `opencode` 程序 |
+| `TERI_GEMINI_BIN` / `TERI_ANTIGRAVITY_BIN` | 指定启动的 `gemini` / `agy` 可执行文件 |
+| `TERI_GEMINI_HOME` / `GEMINI_CLI_HOME` | 前者直接指定 `.gemini` 目录，优先于后者。后者指定它的上级目录，默认是用户主目录 |
+| `TERI_ANTIGRAVITY_HOME` | 只扫描指定的 Antigravity CLI 数据目录，例如 `~/.gemini/antigravity-cli`。默认还会扫描 App 和 IDE |
 | `TERI_OPENCODE_DB` | 指定 OpenCode 数据库，默认 `$XDG_DATA_HOME/opencode/opencode.db` |
 | `CLAUDE_CONFIG_DIR` / `CODEX_HOME` | 与 Claude Code / Codex 自己的含义一致，teri 从这里读会话 |
 | `TERI_SUMMARIZER` | 指定生成项目简报的客户端，可选 `claude` 或 `codex` |
@@ -293,17 +304,18 @@ teri prune --max-size 2G --days 30  # 以 2 GB 为目标，保护最近 30 天�
 
 teri 不运行常驻进程，也不使用异步运行时。启动时，后台线程列出 `~/.claude/projects/*/*.jsonl`（含 `subagents/`）、`~/.codex/sessions/**/rollout-*.jsonl(.zst)` 和 `~/.codex/archived_sessions/`。对缓存里没有、或大小和修改时间变了的文件，按行做轻量识别：先看行首的 `type` 字段，只解析消息和工具调用相关的行，跳过加密推理这类大块内容；多个文件并行处理。结果写入缓存，再与归档索引合并。OpenCode 的会话存在 SQLite 里，teri 只读打开数据库，用聚合查询取统计；归档时把一个会话导出成 JSONL，内容和 `opencode session export` 一致，恢复时交给 `opencode session import`。界面用 Ratatui 绘制，右下角预览在选中会话后由后台读取和排版，普通日志从末尾分块向前找最近 14 条消息。快速滚动时跳过中间项，最近 16 个预览可复用，重新扫描时清空缓存。
 
-上下文分析和交接包使用相同的会话记录。teri 将三家的原生记录整理成提问、回复、思考、工具调用、工具输出、注入内容、压缩这几类，每条带估算的 token 数（中日韩字符按 1 个、其余按 4 字节 1 个估算），有实测用量时按实测值缩放。归档 Claude / Codex 这类只追加的日志时，先核对旧归档对应的前缀 SHA-256，一致就只把新增部分压成一个新的 gzip 段接在后面。
+上下文分析和交接包使用相同的会话记录。teri 将各客户端的记录整理成提问、回复、思考、工具调用、工具输出、注入内容、压缩这几类，每条带估算的 token 数（中日韩字符按 1 个、其余按 4 字节 1 个估算），有实测用量时按实测值缩放。归档 Claude / Codex 这类只追加的日志时，先核对旧归档对应的前缀 SHA-256，一致就只把新增部分压成一个新的 gzip 段接在后面。
 
 ```mermaid
 flowchart LR
     A[Claude Code<br/>~/.claude/projects] --> C[并行扫描<br/>大小 + mtime 缓存]
     B[Codex<br/>~/.codex/sessions] --> C
     O[OpenCode<br/>opencode.db 只读] --> C
+    R[Gemini CLI / Antigravity<br/>只读记录] --> D
     C --> D[按 cwd 归到项目]
     E[归档索引<br/>archive/*.json] --> D
     D --> F[Ratatui 界面]
-    F -->|继续 / 新会话| G[claude / codex / opencode]
+    F -->|继续 / 新会话| G[claude / codex / opencode / gemini / agy]
     F -->|交接| H[交接包]
     F -->|归档 / 恢复| E
 ```
@@ -319,6 +331,8 @@ src/tui.rs                     界面：面板、菜单、全文阅读、后台�
 src/model.rs                   管理名单、会话扫描与缓存、归档与恢复
 src/ops.rs                     读取、导出、交接、复制和移动、删除、启动命令
 src/opencode.rs                OpenCode：只读 SQLite、导出 JSONL、import / delete
+src/gemini.rs                  Gemini CLI 会话日志与项目匹配
+src/antigravity.rs             Antigravity 会话索引与对话记录
 src/context.rs                 统一事件流、上下文用量和构成、压缩记录、工作状态
 src/pack.rs                    交接包、统一压缩提示词
 src/pins.rs                    钉住的消息
@@ -326,7 +340,7 @@ src/policy.rs                  三家的压缩设置与钩子的读写（带备�
 src/hook.rs                    压缩钩子：快照、检查点、补回；Claude 状态栏
 src/memory.rs                  生成项目简报、更新 AGENTS.md 简报区块和 CLAUDE.md 引用
 src/marks.rs                   星标和备注
-src/parse.rs                   Claude / Codex / OpenCode 原生记录 → 角色、类型、文本
+src/parse.rs                   各客户端记录 → 角色、类型、文本
 src/util.rs                    时间、原子写、密钥遮盖、UUID
 ```
 

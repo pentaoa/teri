@@ -55,7 +55,7 @@ fn excerpts(text: &str, kind: K) -> Vec<&str> {
 fn evaluation_call(e: &Ev) -> bool {
     if !matches!(
         e.name.as_str(),
-        "Bash" | "bash" | "exec_command" | "shell" | "shell_command" | "exec"
+        "Bash" | "bash" | "exec_command" | "shell" | "shell_command" | "exec" | "run_shell_command" | "run_command"
     ) {
         return false;
     }

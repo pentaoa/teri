@@ -2,6 +2,20 @@
 
 All notable changes to teri. 中文在前，English follows each section.
 
+## v1.2.0
+
+### 中文
+
+- 支持读取 Gemini CLI 和 Antigravity 的本地会话。可搜索正文、查看占用、导出 Markdown、生成交接包，在已安装的命令行客户端继续或接收交接。两类客户端的原始记录均只读。
+- 选中会话按回车，选择「转到 Gemini 继续」或「转到 Antigravity 继续」。预览确认后，teri 只把本次交接包所在的独立目录添加到目标工作区。
+- Antigravity 只有索引的记录会单独标明。App 和 IDE 的记录请在原应用继续。用 `teri sessions --all` 查找未关联项目的记录。
+
+### English
+
+- Browse Gemini CLI and Antigravity sessions, search messages, inspect storage, export Markdown and create handoff packs. Installed CLIs can resume sessions and receive handoffs. teri reads both clients’ original records without modifying them.
+- Press Enter on a session and choose Gemini or Antigravity as the destination. Once you confirm the preview, teri adds a private directory containing only that handoff pack to the target workspace.
+- Index-only Antigravity records are marked in the list. Resume App and IDE sessions in the original application. Run `teri sessions --all` to find recordings without a registered project.
+
 ## v1.1.0
 
 ### 中文

@@ -30,7 +30,10 @@ impl Msg {
 
 fn message(c: Client, line: &[u8], tools: bool, lim: parse::Limits) -> Option<Msg> {
     let v = serde_json::from_slice::<Value>(line).ok()?;
-    let p = parse::parse(c.key(), &v, lim);
+    from_parsed(parse::parse(c.key(), &v, lim), tools)
+}
+
+fn from_parsed(p: parse::Parsed, tools: bool) -> Option<Msg> {
     let keep = match p.kind.as_str() {
         "message" | "summary" | "compaction" | "compact_mark" => true,
         "tool_call" | "tool_result" | "reasoning" => tools,
@@ -45,10 +48,16 @@ fn message(c: Client, line: &[u8], tools: bool, lim: parse::Limits) -> Option<Ms
 }
 
 fn collect(c: Client, r: Box<dyn BufRead>, tools: bool, lim: parse::Limits) -> Vec<Msg> {
-    r.split(b'\n')
-        .map_while(Result::ok)
-        .filter_map(|l| message(c, &l, tools, lim))
-        .collect()
+    let lines = r.split(b'\n').map_while(Result::ok);
+    if c == Client::Antigravity {
+        // One planner step may contain both a response and several tool calls.
+        return lines
+            .filter_map(|line| serde_json::from_slice::<Value>(&line).ok())
+            .flat_map(|v| crate::antigravity::events(&v))
+            .filter_map(|ev| from_parsed(parse::opencode(&ev, lim), tools))
+            .collect();
+    }
+    lines.filter_map(|l| message(c, &l, tools, lim)).collect()
 }
 
 pub fn messages(s: &Session, tools: bool) -> R<Vec<Msg>> {
@@ -154,7 +163,7 @@ pub fn search(all: &[Session], which: &[usize], q: &str, limit: usize) -> Vec<Hi
     hits
 }
 
-const PREVIEW: parse::Limits = parse::Limits {
+pub(crate) const PREVIEW: parse::Limits = parse::Limits {
     msg: 6_000,
     tool: 300,
     args: 200,
@@ -199,6 +208,12 @@ fn reverse_tail(mut file: impl Read + Seek, c: Client, n: usize, cancelled: &imp
 }
 
 pub fn tail(s: &Session, n: usize, cancelled: impl Fn() -> bool) -> R<Vec<Msg>> {
+    if !s.has_transcript() {
+        return Err("Antigravity 仅有索引，请在原客户端继续".into());
+    }
+    if s.client == Client::Gemini {
+        return crate::gemini::tail(s.path.as_deref().ok_or("找不到 Gemini 会话文件")?, n, cancelled);
+    }
     if s.client != Client::OpenCode {
         if let Some(p) = s.path.as_ref().filter(|p| !is_zst_path(p)) {
             if let Ok(f) = fs::File::open(p) {
@@ -363,6 +378,19 @@ pub fn handoff_cmd(from: Client, to: Client, dir: &str, pack_path: &Path, title:
     } else {
         if to == Client::OpenCode {
             c.arg("--prompt");
+        } else if to.read_only() {
+            // Only add the newly created directory containing this one pack.
+            if pack_path.file_name().is_some_and(|n| n == "handoff.md") {
+                if let Some(parent) = pack_path.parent() {
+                    c.arg(if to == Client::Gemini {
+                        "--include-directories"
+                    } else {
+                        "--add-dir"
+                    })
+                    .arg(parent);
+                }
+            }
+            c.arg("--prompt-interactive");
         }
         format!(
             "继续 {source} 会话中的任务。请完整读取交接文件 {}，若无法读取请告知我。{ask}",
@@ -432,6 +460,7 @@ pub fn export(s: &Session, kind: ExportKind, project: &str) -> R<(PathBuf, usize
             let p = crate::pack::build(s, project, None)?;
             (format!("{base}-pack.md"), p.text.into_bytes(), p.redactions)
         }
+        ExportKind::Raw if s.client.read_only() => return Err("该客户端只支持导出 Markdown 或交接包".into()),
         ExportKind::Raw if s.client == Client::OpenCode => {
             let v = crate::opencode::to_import(&read_all(s)?)?;
             let (t, n) = redact(&serde_json::to_string_pretty(&v).ctx("encode")?);
@@ -470,12 +499,15 @@ fn rewrite_path_re(old: &str) -> Regex {
 /// the old project are rewritten and the copy gets a fresh session id, so the original
 /// stays intact and resumable. Returns (new id, new file).
 pub fn copy_to(s: &Session, from_root: &str, to_root: &str) -> R<(String, PathBuf)> {
+    if s.client.read_only() {
+        return Err(format!("{} 的原生记录为只读", s.client.label()));
+    }
     let raw = read_all(s)?;
     let text = String::from_utf8(raw).map_err(|_| "会话文件不是合法的 UTF-8")?;
     let new_id = match s.client {
         Client::Claude => uuid_v4(),
         Client::Codex => uuid_v7(),
-        Client::OpenCode => return Err("OpenCode 会话暂不支持复制或移动".into()),
+        _ => return Err(format!("{} 会话暂不支持复制或移动", s.client.label())),
     };
     let old_cwd = if s.meta.cwd.is_empty() {
         from_root.to_string()
@@ -514,6 +546,9 @@ pub fn fork_at(s: &Session, turns: usize, fallback_dir: &str) -> R<(Command, Str
     } else {
         fallback_dir.to_string()
     };
+    if s.client.read_only() {
+        return Err(format!("{} 不支持原生分叉，请用交接包开启新会话", s.client.label()));
+    }
     let all_turns = s.meta.user_msgs as usize;
     if s.client == Client::OpenCode {
         let new_id = crate::opencode::fork(&s.meta.id, turns)?;
@@ -529,6 +564,9 @@ pub fn fork_at(s: &Session, turns: usize, fallback_dir: &str) -> R<(Command, Str
         };
         c.current_dir(&dir);
         return Ok((c, format!("{} 原生分叉（保留全部 {all_turns} 轮）", s.client.label())));
+    }
+    if s.client.read_only() {
+        return Err(format!("{} 的原生记录为只读", s.client.label()));
     }
     let raw = read_all(s)?;
     let text = String::from_utf8(raw).map_err(|_| "会话文件不是合法的 UTF-8")?;
@@ -568,7 +606,7 @@ fn native_dst(c: Client, id: &str, cwd: &str) -> R<PathBuf> {
     let new_id = id;
     Ok(match c {
         Client::Claude => claude_dir_for(cwd).join(format!("{new_id}.jsonl")),
-        Client::OpenCode => return Err("OpenCode 会话暂不支持".into()),
+        Client::OpenCode | Client::Gemini | Client::Antigravity => return Err(format!("{} 会话暂不支持", c.label())),
         Client::Codex => {
             let (y, m, d, h, mi, se) = local_parts(now_ms());
             codex_home()
@@ -634,12 +672,15 @@ fn slim_value(out: &mut Value, images: bool) -> u64 {
 /// A copy of the session, resumable natively, with large tool outputs replaced by a
 /// one-line note. The original stays untouched. Returns (new id, file, tokens saved).
 pub fn slim_copy(s: &Session) -> R<(String, PathBuf, u64)> {
+    if s.client.read_only() {
+        return Err(format!("{} 的原生记录为只读", s.client.label()));
+    }
     let raw = read_all(s)?;
     let text = String::from_utf8(raw).map_err(|_| "会话文件不是合法的 UTF-8")?;
     let new_id = match s.client {
         Client::Claude => uuid_v4(),
         Client::Codex => uuid_v7(),
-        Client::OpenCode => return Err("OpenCode 会话暂不支持瘦身".into()),
+        _ => return Err(format!("{} 会话暂不支持瘦身", s.client.label())),
     };
     let mut saved = 0u64;
     let mut out = String::with_capacity(text.len());
@@ -676,7 +717,7 @@ pub fn slim_copy(s: &Session) -> R<(String, PathBuf, u64)> {
                             }
                         }
                     }
-                    Client::OpenCode => {}
+                    Client::OpenCode | Client::Gemini | Client::Antigravity => {}
                 }
                 if changed {
                     out.push_str(&v.to_string().replace(&s.meta.id, &new_id));
@@ -733,6 +774,7 @@ pub fn rename(s: &Session, title: &str) -> R<()> {
             append_line(&codex_home().join("session_index.jsonl"), &line.to_string())
         }
         Client::OpenCode => crate::opencode::rename(&s.meta.id, title),
+        Client::Gemini | Client::Antigravity => Err(format!("请在 {} 中改名", s.client.label())),
     }
 }
 
@@ -795,7 +837,10 @@ pub fn resume_cmd(s: &Session, fallback_dir: &str) -> Command {
     };
     let mut c = Command::new(s.client.bin());
     match s.client {
-        Client::Claude => {
+        Client::Antigravity => {
+            c.arg("--conversation").arg(&s.meta.id);
+        }
+        Client::Claude | Client::Gemini => {
             c.arg("--resume").arg(&s.meta.id);
         }
         Client::Codex => {
@@ -812,6 +857,9 @@ pub fn resume_cmd(s: &Session, fallback_dir: &str) -> Command {
 /// Bring a session back into the client's own list before resuming it, using the client's
 /// own command (Codex: `codex unarchive`).
 pub fn prepare_resume(s: &Session) -> R<()> {
+    if s.client.read_only() && !s.can_resume() {
+        return Err("请在原客户端继续该会话".into());
+    }
     if s.native_archived() {
         let out = Command::new(s.client.bin())
             .args(["unarchive", &s.meta.id])
@@ -833,6 +881,8 @@ pub fn new_cmd(client: Client, dir: &str, prompt: Option<&str>) -> Command {
     if let Some(p) = prompt {
         if client == Client::OpenCode {
             c.arg("--prompt");
+        } else if client.read_only() {
+            c.arg("--prompt-interactive");
         }
         c.arg(p);
     }
@@ -843,6 +893,42 @@ pub fn new_cmd(client: Client, dir: &str, prompt: Option<&str>) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn google_clients_use_interactive_prompts_and_exact_resume_ids() {
+        let dir = "/work space";
+        let pack = Path::new("/private folder/one/handoff.md");
+        for (client, resume, include) in [
+            (Client::Gemini, "--resume", "--include-directories"),
+            (Client::Antigravity, "--conversation", "--add-dir"),
+        ] {
+            let s = Session {
+                client,
+                path: Some("/.gemini/antigravity-cli/brain/test".into()),
+                size: 0,
+                mtime: 0,
+                arch: Arch::None,
+                arch_size: 0,
+                meta: Meta {
+                    id: "one-id".into(),
+                    ..Meta::default()
+                },
+            };
+            let c = resume_cmd(&s, dir);
+            assert_eq!(c.get_current_dir(), Some(Path::new(dir)));
+            assert_eq!(c.get_args().collect::<Vec<_>>(), [resume, "one-id"]);
+            let c = new_cmd(client, dir, Some("hello"));
+            assert_eq!(c.get_args().collect::<Vec<_>>(), ["--prompt-interactive", "hello"]);
+            assert_eq!(new_cmd(client, dir, None).get_args().len(), 0);
+            let c = handoff_cmd(Client::Claude, client, dir, pack, "secret title");
+            let args: Vec<_> = c.get_args().collect();
+            assert_eq!(args[..3], [include, "/private folder/one", "--prompt-interactive"]);
+            assert_eq!(args.len(), 4);
+            let prompt = args[3].to_string_lossy();
+            assert!(prompt.contains(pack.to_str().unwrap()));
+            assert!(!prompt.contains("secret title"));
+        }
+    }
+
     #[test]
     fn claude_gets_native_title_but_never_first_message_in_argv() {
         let mut s = Session {

@@ -1,5 +1,7 @@
+mod antigravity;
 mod codex_handoff;
 mod context;
+mod gemini;
 mod hook;
 mod marks;
 mod memory;
@@ -17,14 +19,14 @@ mod util;
 use model::*;
 use util::*;
 
-const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管理
+const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode / Gemini CLI / Antigravity 会话管理
 
   teri                 把当前目录加入管理名单（已在名单里则跳过），打开界面
   teri open            只打开界面，不加入当前目录
   teri add [目录]      加入管理名单
   teri rm [目录]       移出管理名单（不删除任何文件）
   teri ls              列出项目和会话数
-  teri sessions [目录] [--sort size] 列出会话，按占用排序时显示原生和归档明细
+  teri sessions [目录] [--all] [--sort size] 列出会话，按占用排序时显示原生和归档明细
   teri archive [--all] 归档当前项目（或全部项目）有新内容的会话，适合放进 cron
   teri ctx <会话ID>    上下文分析：用量、构成、压缩记录、能省下的
   teri slim <会话ID>   瘦身：复制出一个大段工具输出换成一行说明的新会话
@@ -52,7 +54,9 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode 会话管�
 导出：~/teri-exports/<项目>/
 环境变量：TERI_HOME、TERI_EXPORT_DIR、TERI_CLAUDE_BIN、TERI_CODEX_BIN、
           TERI_OPENCODE_BIN、TERI_OPENCODE_DB、TERI_SUMMARIZER、
+          TERI_GEMINI_BIN、TERI_GEMINI_HOME、TERI_ANTIGRAVITY_BIN、TERI_ANTIGRAVITY_HOME、
           TERI_CLAUDE_WINDOW、TERI_CODEX_WINDOW、TERI_OPENCODE_WINDOW、
+          TERI_GEMINI_WINDOW、TERI_ANTIGRAVITY_WINDOW、
           TERI_PACK_PCT、TERI_STATUSLINE_WARN
 "#;
 
@@ -182,7 +186,7 @@ fn rm(args: &Args) -> R<()> {
 fn group(reg: &Registry, all: &[Session]) -> Vec<Vec<usize>> {
     let mut g = vec![vec![]; reg.projects.len()];
     for (i, s) in all.iter().enumerate() {
-        if s.meta.user_msgs == 0 && s.arch != Arch::Only {
+        if s.meta.user_msgs == 0 && s.arch != Arch::Only && s.client != Client::Antigravity {
             continue;
         }
         if let Some(pi) = reg.find(&s.meta.cwd) {
@@ -464,7 +468,7 @@ fn ls() -> R<()> {
     for (p, l) in reg.projects.iter().zip(&g) {
         let pending = l
             .iter()
-            .filter(|&&i| matches!(all[i].arch, Arch::Stale | Arch::None))
+            .filter(|&&i| !all[i].client.read_only() && matches!(all[i].arch, Arch::Stale | Arch::None))
             .count();
         let last = l.iter().map(|&i| all[i].meta.last_ts).max().unwrap_or(0);
         println!(
@@ -482,15 +486,20 @@ fn ls() -> R<()> {
 fn sessions(args: &Args) -> R<()> {
     let reg = Registry::load()?;
     let d = dir_arg(args);
-    let Some(pi) = reg.find(&d) else {
-        return Err(format!("{d} 不在名单里"));
+    let pi = if args.flag("all") {
+        None
+    } else {
+        Some(reg.find(&d).ok_or_else(|| format!("{d} 不在名单里"))?)
     };
     if args.flag("sort") || args.opt("sort").is_some_and(|v| v != "size") {
         return Err("按占用排序请用 --sort size".into());
     }
     let all = scan();
     if args.opt("sort") == Some("size") {
-        let mut sessions: Vec<_> = all.iter().filter(|s| reg.find(&s.meta.cwd) == Some(pi)).collect();
+        let mut sessions: Vec<_> = all
+            .iter()
+            .filter(|s| pi.is_none_or(|p| reg.find(&s.meta.cwd) == Some(p)))
+            .collect();
         sessions.sort_by_key(|s| std::cmp::Reverse(s.storage_bytes()));
         for s in sessions {
             let prefix = if s.meta.parent.is_some() { "⑂ " } else { "" };
@@ -504,7 +513,11 @@ fn sessions(args: &Args) -> R<()> {
         }
         return Ok(());
     }
-    let g = group(&reg, &all);
+    let selected: Vec<usize> = if let Some(pi) = pi {
+        group(&reg, &all).swap_remove(pi)
+    } else {
+        (0..all.len()).collect()
+    };
     let now = now_ms();
     let keys: std::collections::HashSet<String> = all.iter().map(|s| s.key()).collect();
     let parent_key = |s: &Session| {
@@ -514,26 +527,36 @@ fn sessions(args: &Args) -> R<()> {
             .map(|p| format!("{}:{p}", s.client.key()))
             .filter(|k| keys.contains(k))
     };
+    // Index children once. Listing all projects must stay linear in the
+    // number of top-level sessions, including histories with no children.
+    let mut children: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (i, s) in all.iter().enumerate() {
+        if let Some(key) = parent_key(s) {
+            children.entry(key).or_default().push(i);
+        }
+    }
     let mut order: Vec<(usize, bool)> = vec![];
-    for &i in &g[pi] {
+    for i in selected {
         if parent_key(&all[i]).is_some() {
             continue;
         }
         order.push((i, false));
-        let k = all[i].key();
-        let mut kids: Vec<usize> = (0..all.len())
-            .filter(|&j| parent_key(&all[j]).as_deref() == Some(k.as_str()))
-            .collect();
-        kids.sort_by_key(|&j| all[j].meta.first_ts);
-        order.extend(kids.into_iter().map(|j| (j, true)));
+        if let Some(mut kids) = children.remove(&all[i].key()) {
+            kids.sort_by_key(|&j| all[j].meta.first_ts);
+            order.extend(kids.into_iter().map(|j| (j, true)));
+        }
     }
     for (i, child) in order {
         let s = &all[i];
-        let a = match s.arch {
-            Arch::Current => "●",
-            Arch::Stale => "◐",
-            Arch::None => "○",
-            Arch::Only => "◌",
+        let a = if s.client.read_only() {
+            "–"
+        } else {
+            match s.arch {
+                Arch::Current => "●",
+                Arch::Stale => "◐",
+                Arch::None => "○",
+                Arch::Only => "◌",
+            }
         };
         let ctx = if s.meta.ctx > 0 {
             let w = context::window_for(s.client, s.meta.window, s.meta.max_ctx);
@@ -548,7 +571,9 @@ fn sessions(args: &Args) -> R<()> {
             s.meta.msgs,
             ago(s.meta.last_ts, now),
             s.storage_label(),
-            if child {
+            if !s.has_transcript() {
+                format!("[仅索引] {}", one_line(&s.title(), 60))
+            } else if child {
                 format!("  ⑂ {}", one_line(s.meta.agent.as_deref().unwrap_or("subagent"), 56))
             } else {
                 one_line(&s.title(), 60)
@@ -592,6 +617,14 @@ fn ctx_cmd(args: &Args) -> R<()> {
 }
 
 fn pack_cmd(args: &Args) -> R<()> {
+    fn project(reg: &Registry, s: &Session) -> String {
+        if s.meta.cwd.is_empty() {
+            return "(未关联项目)".into();
+        }
+        reg.find(&s.meta.cwd)
+            .map(|i| reg.projects[i].path.clone())
+            .unwrap_or_else(|| s.meta.cwd.clone())
+    }
     // Keep old scripts working, without exposing a mode selector or invoking a model.
     args.check_options(&["level"], &[])?;
     match args.opt("level") {
@@ -611,10 +644,7 @@ fn pack_cmd(args: &Args) -> R<()> {
             }
         }
         let reg = Registry::load()?;
-        let project = reg
-            .find(&list[0].meta.cwd)
-            .map(|i| reg.projects[i].path.clone())
-            .unwrap_or_else(|| list[0].meta.cwd.clone());
+        let project = project(&reg, &list[0]);
         let (text, path) = pack::build_merged(&list, &project, None)?;
         eprintln!(
             "合并 {} 个会话，约 {} token",
@@ -626,10 +656,7 @@ fn pack_cmd(args: &Args) -> R<()> {
     }
     let s = find_session(args)?;
     let reg = Registry::load()?;
-    let project = reg
-        .find(&s.meta.cwd)
-        .map(|i| reg.projects[i].path.clone())
-        .unwrap_or_else(|| s.meta.cwd.clone());
+    let project = project(&reg, &s);
     let p = pack::build(&s, &project, None)?;
     let path = pack::write(&s, &p)?;
     eprintln!(
@@ -667,7 +694,7 @@ fn archive_cmd(args: &Args) -> R<()> {
         }
         for &i in l {
             let s = &all[i];
-            if s.path.is_none() || s.arch == Arch::Current {
+            if s.client.read_only() || s.path.is_none() || s.arch == Arch::Current {
                 continue;
             }
             match archive(s) {

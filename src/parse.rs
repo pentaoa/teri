@@ -111,7 +111,12 @@ pub fn compact_mark_text(trigger: Option<&str>, pre: Option<u64>) -> String {
 pub fn parse(client: &str, v: &Value, lim: Limits) -> Parsed {
     match client {
         "claude" => claude(v, lim),
-        "opencode" => opencode(v, lim),
+        "opencode" | "gemini" => opencode(v, lim),
+        "antigravity" => crate::antigravity::events(v)
+            .iter()
+            .map(|ev| opencode(ev, lim))
+            .find(|p| !p.text.trim().is_empty())
+            .unwrap_or_else(|| blank("system", "meta")),
         _ => codex(v, lim),
     }
 }
