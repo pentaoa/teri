@@ -336,19 +336,9 @@ teri 不运行常驻进程，也不使用异步运行时。启动时，后台线
 
 上下文分析和交接包使用相同的会话记录。teri 将各客户端的记录整理成提问、回复、思考、工具调用、工具输出、注入内容、压缩这几类，每条带估算的 token 数（中日韩字符按 1 个、其余按 4 字节 1 个估算），有实测用量时按实测值缩放。归档 Claude / Codex 这类只追加的日志时，先核对旧归档对应的前缀 SHA-256，一致就只把新增部分压成一个新的 gzip 段接在后面。
 
-```mermaid
-flowchart LR
-    A[Claude Code<br/>~/.claude/projects] --> C[并行扫描<br/>大小 + mtime 缓存]
-    B[Codex<br/>~/.codex/sessions] --> C
-    O[OpenCode<br/>opencode.db 只读] --> C
-    R[Gemini CLI / Antigravity<br/>只读记录] --> D
-    C --> D[按 cwd 归到项目]
-    E[归档索引<br/>archive/*.json] --> D
-    D --> F[Ratatui 界面]
-    F -->|继续 / 新会话| G[claude / codex / opencode / gemini / agy]
-    F -->|交接| H[交接包]
-    F -->|归档 / 恢复| E
-```
+<p align="center">
+  <img src="assets/teri-architecture.png" alt="teri System Architecture: Unified Event IR, Streaming Multimodal Snapshot Surgery, and Single-Path Highest-Fidelity Cross-Agent Handoff" width="100%">
+</p>
 
 <details>
 <summary>项目结构</summary>

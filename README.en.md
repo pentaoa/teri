@@ -139,7 +139,7 @@ Press `t` to hand off a session or `z` to save the handoff pack alone. Both open
 In long multimodal Codex sessions with frequent screenshots, artwork or audio clips, each server-side `compacted` record writes its retained `replacement_history` (paired 1:1 with `replacement_history_metadata`) onto a single JSONL line—inline base64 `input_audio` and `input_image` blocks included. Over dozens of compactions, the rollout file grows past multiple gigabytes while the final active `compacted` snapshot alone can still carry tens of megabytes of binary blobs. Once the thread nears the context limit again, pre-turn remote compaction must re-upload nearly 100 MB over WebSocket on every turn and gets trapped in 300-second stream timeouts.
 
 <p align="center">
-  <img src="assets/case-slim.en.png" alt="teri multimodal multi-GB session slimming and compaction recovery" width="100%">
+  <img src="assets/case-slim.png" alt="teri multimodal multi-GB session slimming and compaction recovery" width="100%">
 </p>
 
 Measured locally on two multi-day multimodal Codex sessions:
@@ -153,7 +153,7 @@ Measured locally on two multi-day multimodal Codex sessions:
 Evaluated on a real 5-day Codex session (154.7 MB, 897 dialogue turns, 5,923 tool calls, 37 encrypted compactions) and an 8.7 MB multi-turn Antigravity session, comparing `v1.3.0` (raw tool-call lines + 30k cap) against `v1.4.0` (tool-burst folding, dialogue-first packing, 1M window scaling and native multi-turn conversion):
 
 <p align="center">
-  <img src="assets/eval-handoff.en.png" alt="teri multi-dimensional cross-agent handoff evaluation" width="100%">
+  <img src="assets/eval-handoff.png" alt="teri multi-dimensional cross-agent handoff evaluation" width="100%">
 </p>
 
 - **Zero multi-day blackout (Codex → Antigravity)**: Under `v1.3.0`, 5,923 tool lines starved the 30k budget and blacked out 3 full days (0/666 messages retained; 8.1% overall). In `v1.4.0`, `teri` builds a single 416 KB high-fidelity file in **0.93 s** retaining **897/897 (100.0%, 0 clipped)**, infers the active working repository and passes live Day-1 & Day-5 model recall.
@@ -334,19 +334,9 @@ If an original file gets shorter or is rewritten, teri renames the older archive
 
 teri has no daemon and no async runtime. At startup, a background thread lists `~/.claude/projects/*/*.jsonl` (including `subagents/`) and `~/.codex/sessions/**/rollout-*.jsonl(.zst)` and `~/.codex/archived_sessions/`. Files missing from the cache, or whose size or modification time changed, are read line by line. teri first checks the line's `type` field, so it parses only message and tool-call lines and skips large items such as encrypted reasoning. Several files are processed in parallel. The results go into the cache and are merged with the archive index. OpenCode keeps sessions in SQLite: teri opens the database read-only and gets the stats with aggregate queries. To archive a session it exports it as JSONL whose content matches `opencode session export`, and restoring hands it to `opencode session import`. Ratatui draws the UI. The preview loads and wraps text in the background, skipping intermediate selections during fast scrolling. For plain logs it reads backwards in blocks until it finds 14 messages. It caches up to 16 previews until the next scan.
 
-```mermaid
-flowchart LR
-    A[Claude Code<br/>~/.claude/projects] --> C[Parallel scan<br/>size + mtime cache]
-    B[Codex<br/>~/.codex/sessions] --> C
-    O[OpenCode<br/>opencode.db read-only] --> C
-    R[Gemini CLI / Antigravity<br/>read-only records] --> D
-    C --> D[Group by cwd into projects]
-    E[Archive index<br/>archive/*.json] --> D
-    D --> F[Ratatui UI]
-    F -->|resume / new session| G[claude / codex / opencode / gemini / agy]
-    F -->|hand off| H[Handoff pack]
-    F -->|archive / restore| E
-```
+<p align="center">
+  <img src="assets/teri-architecture.png" alt="teri System Architecture: Unified Event IR, Streaming Multimodal Snapshot Surgery, and Single-Path Highest-Fidelity Cross-Agent Handoff" width="100%">
+</p>
 
 Context analysis and handoff packs use the same session records. teri groups each client's records into prompts, replies, thinking, tool calls, tool output, injected content and compactions, each with an estimated token count (one per CJK character, one per 4 bytes otherwise), scaled to the measured usage when there is one. When archiving append-only logs (Claude, Codex), teri checks the SHA-256 of the prefix the old archive covers; if it matches, only the new part is compressed and appended as another gzip member.
 
