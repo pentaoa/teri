@@ -101,8 +101,9 @@ pub struct Doc {
     pub live_media: (usize, u64),
 }
 
-/// Context window for a session. Codex records it; for the others it is inferred:
-/// a context larger than 200k can only fit a 1M window. TERI_<CLIENT>_WINDOW overrides.
+/// Context window for a session. Codex records it; Google clients use a 1M window;
+/// for the others it is inferred (a context larger than 200k can only fit a 1M window).
+/// TERI_<CLIENT>_WINDOW overrides.
 pub fn window_for(c: Client, reported: Option<u64>, max_ctx: u64) -> u64 {
     let var = format!("TERI_{}_WINDOW", c.key().to_uppercase());
     if let Some(w) = std::env::var(&var).ok().and_then(|v| parse_count(&v)) {
@@ -111,7 +112,7 @@ pub fn window_for(c: Client, reported: Option<u64>, max_ctx: u64) -> u64 {
     if let Some(w) = reported.filter(|w| *w > 0) {
         return w;
     }
-    if max_ctx > 200_000 {
+    if matches!(c, Client::Antigravity | Client::Gemini) || max_ctx > 200_000 {
         1_000_000
     } else {
         200_000

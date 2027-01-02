@@ -6,6 +6,7 @@ mod hook;
 mod marks;
 mod memory;
 mod model;
+mod native_handoff;
 mod opencode;
 mod ops;
 mod pack;
@@ -30,7 +31,10 @@ const USAGE: &str = r#"teri — 本地 Claude Code / Codex / OpenCode / Gemini C
   teri archive [--all] 归档当前项目（或全部项目）有新内容的会话，适合放进 cron
   teri ctx <会话ID>    上下文分析：用量、构成、压缩记录、能省下的
   teri slim <会话ID>   瘦身：复制出一个大段工具输出换成一行说明的新会话
-  teri pack <会话ID>... 本地生成交接包，打印路径。多个 ID 合并为一份
+  teri pack <会话ID>... [--to 目标]
+                       本地生成交接包，打印路径。多个 ID 合并为一份
+  teri handoff <会话ID> <目标客户端>
+                       按目标端最高保真路径交接（Codex/Claude/OpenCode 原生多轮转换，Antigravity/Gemini 单文件）
   teri fork <会话ID> [--turn N]
                        分叉：保留前 N 轮（默认全部），打印继续新会话的命令
   teri stats [目录] [--all] [--days N]
@@ -86,6 +90,7 @@ fn main() {
         "archive" => archive_cmd(&args),
         "ctx" => ctx_cmd(&args),
         "pack" => pack_cmd(&args),
+        "handoff" => handoff_cli_cmd(&args),
         "slim" => find_session(&args).and_then(|s| {
             let (id, path, saved) = ops::slim_copy(&s)?;
             eprintln!("新会话 {id}，省下约 {} token", human_tokens(saved));
@@ -617,6 +622,71 @@ fn ctx_cmd(args: &Args) -> R<()> {
     Ok(())
 }
 
+fn parse_target_client(raw: &str) -> R<Client> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude" | "cl" => Ok(Client::Claude),
+        "codex" | "cx" => Ok(Client::Codex),
+        "opencode" | "oc" => Ok(Client::OpenCode),
+        "gemini" | "gm" => Ok(Client::Gemini),
+        "antigravity" | "agy" | "ag" => Ok(Client::Antigravity),
+        other => Err(format!(
+            "未知目标客户端 `{other}`（可选 claude / codex / opencode / gemini / antigravity）"
+        )),
+    }
+}
+
+fn handoff_cli_cmd(args: &Args) -> R<()> {
+    args.check_options(&[], &[])?;
+    let target_raw = args
+        .pos
+        .get(1)
+        .ok_or("用法：teri handoff <会话ID> <codex|claude|opencode|antigravity|gemini>")?;
+    let to = parse_target_client(target_raw)?;
+    let s = find_session(args)?;
+    if !s.has_transcript() {
+        return Err("这个会话只有索引，没有可读取的正文".into());
+    }
+    let reg = Registry::load()?;
+    let project = if s.meta.cwd.is_empty() {
+        ".".into()
+    } else {
+        reg.find(&s.meta.cwd)
+            .map(|i| reg.projects[i].path.clone())
+            .unwrap_or_else(|| s.meta.cwd.clone())
+    };
+    let title = ops::handoff_title(&s);
+    let p = pack::build(&s, &project, Some(to))?;
+    if native_handoff::supports(to) && !p.turns.is_empty() {
+        let nh = native_handoff::create(to, &project, &title, &p)?;
+        let where_str = nh
+            .path
+            .as_ref()
+            .map(|p| format!("，文件 {}", p.display()))
+            .unwrap_or_default();
+        eprintln!(
+            "已原生转为 {} 会话 {}（{} 轮，约 {} token，{}{where_str}）",
+            to.label(),
+            nh.id,
+            nh.turns,
+            human_tokens(p.tokens),
+            p.coverage()
+        );
+        let prog = nh.cmd.get_program().to_string_lossy().into_owned();
+        let argv: Vec<String> = nh.cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        println!("{prog} {}", argv.join(" "));
+        return Ok(());
+    }
+    let path = pack::write_for(&s, &p, Some(to))?;
+    eprintln!(
+        "已生成 {} 高保真单文件交接包（约 {} token，{}）",
+        to.label(),
+        human_tokens(p.tokens),
+        p.coverage()
+    );
+    println!("{}", path.display());
+    Ok(())
+}
+
 fn pack_cmd(args: &Args) -> R<()> {
     fn project(reg: &Registry, s: &Session) -> String {
         if s.meta.cwd.is_empty() {
@@ -627,7 +697,11 @@ fn pack_cmd(args: &Args) -> R<()> {
             .unwrap_or_else(|| s.meta.cwd.clone())
     }
     // Keep old scripts working, without exposing a mode selector or invoking a model.
-    args.check_options(&["level"], &[])?;
+    args.check_options(&["level", "to"], &[])?;
+    let target = match args.opt("to") {
+        Some(t) => Some(parse_target_client(t)?),
+        None => None,
+    };
     match args.opt("level") {
         None | Some("1") => {}
         Some("2" | "3") => eprintln!("teri › --level 已停用，将生成默认交接包。"),
@@ -646,7 +720,7 @@ fn pack_cmd(args: &Args) -> R<()> {
         }
         let reg = Registry::load()?;
         let project = project(&reg, &list[0]);
-        let (text, path) = pack::build_merged(&list, &project, None)?;
+        let (text, path) = pack::build_merged(&list, &project, target)?;
         eprintln!(
             "合并 {} 个会话，约 {} token",
             list.len(),
@@ -658,8 +732,8 @@ fn pack_cmd(args: &Args) -> R<()> {
     let s = find_session(args)?;
     let reg = Registry::load()?;
     let project = project(&reg, &s);
-    let p = pack::build(&s, &project, None)?;
-    let path = pack::write(&s, &p)?;
+    let p = pack::build(&s, &project, target)?;
+    let path = pack::write_for(&s, &p, target)?;
     eprintln!(
         "交接包约 {} token（原上下文约 {}）{}",
         human_tokens(p.tokens),

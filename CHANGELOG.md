@@ -2,6 +2,24 @@
 
 All notable changes to teri. 中文在前，English follows each section.
 
+## v1.4.0
+
+### 中文
+
+- 升级为「单一最高保真路径」跨客户端交接：不增加档位选择负担，按目标客户端能力自动走保真度最高的通道。
+  - **Codex / Claude Code / OpenCode** 改为**原生多轮转录**（直接写入目标端原生多轮会话并注册索引，磁盘零 `.md` 残留，打开即直接续聊，无需首轮读文件；OpenCode 导入默认走 `--standalone` 避免后台服务句柄阻塞）。
+  - **Antigravity / Gemini CLI** 保持单文件私有目录通道，识别 1M 上下文窗口将预算上限放宽至 150k token，并自动清理超 7 天过期交接目录。
+- 解决超长会话的工具突发预算饥饿：连续工具调用自动折叠为单行摘要（保留报错与改动文件），装填时严格优先保留真实人机对话；自动识别实际操作仓库目录并校准末轮对话时间戳。5 天 897 条消息、5,923 次工具调用的实测会话跨端保留率从 8.1% 提升至 100%。
+- 新增 `teri handoff <会话ID> <目标客户端>` 子命令，并在 `teri pack` 支持可选 `--to <目标客户端>`。
+
+### English
+
+- Single highest-fidelity path for cross-client handoffs with zero extra mode selection:
+  - **Codex, Claude Code and OpenCode** now receive **native multi-turn session conversions** directly in each client's native format (leaving zero `.md` pack files on disk and resuming directly into real multi-turn chat without a file-reading turn; OpenCode imports use `--standalone` to avoid lingering background-service pipe handles).
+  - **Antigravity and Gemini CLI** retain a single self-contained `handoff.md` inside a private directory, scale budgets to their 1M context window (up to 150k tokens) and automatically prune stale transfer directories older than 7 days.
+- Eliminated tool-burst budget starvation on long sessions: consecutive tool calls fold into compact one-line summaries (preserving errors and modified file hints), real dialogue is packed strictly ahead of tool summaries, and headers infer the active working repository and align end timestamps to the last real dialogue turn—lifting 5-day cross-agent dialogue retention from 8.1% to 100% (897/897).
+- Added `teri handoff <session-id> <target>` and optional `--to <target>` on `teri pack`.
+
 ## v1.3.0
 
 ### 中文

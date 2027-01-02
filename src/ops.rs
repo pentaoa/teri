@@ -660,7 +660,7 @@ pub fn fork_at(s: &Session, turns: usize, fallback_dir: &str) -> R<(Command, Str
 }
 
 /// Where a new native session file with `id` goes.
-fn native_dst(c: Client, id: &str, cwd: &str) -> R<PathBuf> {
+pub(crate) fn native_dst(c: Client, id: &str, cwd: &str) -> R<PathBuf> {
     let new_id = id;
     Ok(match c {
         Client::Claude => claude_dir_for(cwd).join(format!("{new_id}.jsonl")),
@@ -830,27 +830,19 @@ fn slim_codex_item(item: &mut Value) -> u64 {
     }
 }
 
-fn register_codex_clone(s: &Session, new_id: &str, suffix: Option<&str>) {
-    let mut registered_title = String::new();
-    if s.meta.named && !s.meta.title.trim().is_empty() {
-        let base = handoff_title(s);
-        if !base.is_empty() {
-            let title = match suffix {
-                Some(sfx) => format!("{base}{sfx}"),
-                None => base,
-            };
-            let line = serde_json::json!({
-                "id": new_id,
-                "thread_name": title,
-                "updated_at": chrono_like(now_ms()),
-            });
-            let idx = codex_home().join("session_index.jsonl");
-            if idx.exists() {
-                let _ = append_line(&idx, &line.to_string());
-            } else {
-                let _ = atomic_write(&idx, format!("{line}\n").as_bytes());
-            }
-            registered_title = title;
+pub(crate) fn register_codex_thread(new_id: &str, title: &str) {
+    let title = title.trim();
+    if !title.is_empty() {
+        let line = serde_json::json!({
+            "id": new_id,
+            "thread_name": title,
+            "updated_at": chrono_like(now_ms()),
+        });
+        let idx = codex_home().join("session_index.jsonl");
+        if idx.exists() {
+            let _ = append_line(&idx, &line.to_string());
+        } else {
+            let _ = atomic_write(&idx, format!("{line}\n").as_bytes());
         }
     }
     if !cfg!(test) && Client::Codex.installed() {
@@ -865,9 +857,23 @@ fn register_codex_clone(s: &Session, new_id: &str, suffix: Option<&str>) {
                 n.starts_with("state_") && n.ends_with(".sqlite")
             });
         if has_sqlite {
-            let _ = crate::codex_handoff::register(&Client::Codex.bin(), new_id, &registered_title);
+            let _ = crate::codex_handoff::register(&Client::Codex.bin(), new_id, title);
         }
     }
+}
+
+fn register_codex_clone(s: &Session, new_id: &str, suffix: Option<&str>) {
+    let mut registered_title = String::new();
+    if s.meta.named && !s.meta.title.trim().is_empty() {
+        let base = handoff_title(s);
+        if !base.is_empty() {
+            registered_title = match suffix {
+                Some(sfx) => format!("{base}{sfx}"),
+                None => base,
+            };
+        }
+    }
+    register_codex_thread(new_id, &registered_title);
 }
 
 /// A copy of the session, resumable natively, with large tool outputs and inline
@@ -1042,7 +1048,7 @@ pub fn rename(s: &Session, title: &str) -> R<()> {
 }
 
 /// RFC 3339 UTC timestamp, the form Codex writes.
-fn chrono_like(ms: i64) -> String {
+pub(crate) fn chrono_like(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
@@ -1066,7 +1072,7 @@ fn chrono_like(ms: i64) -> String {
     )
 }
 
-fn append_line(p: &Path, line: &str) -> R<()> {
+pub(crate) fn append_line(p: &Path, line: &str) -> R<()> {
     use std::io::Write;
     let mut f = fs::OpenOptions::new()
         .append(true)

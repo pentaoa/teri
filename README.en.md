@@ -104,7 +104,7 @@ Press `t` to hand off a session or `z` to save the handoff pack alone. Both open
 | **Context gauge** | Reads the token usage each client records (Claude's `usage`, Codex's `token_count`, OpenCode's `tokens`) and shows it as a share of the window |
 | **Context analysis** | Press <kbd>i</kbd>: what the live context is made of (tool output, tool calls, thinking, images & attachments, injected instructions…), including items retained inside Codex `compacted` snapshots, split by tool, with the largest items and savings hints (repeated file reads, huge outputs, retained inline media blobs) |
 | **Compaction timeline** | Recognises each client's native compaction record (Claude `compact_boundary`, Codex `compacted`, OpenCode `compaction`) and shows the pre-compaction token count and the summary in the reader |
-| **Handoff pack** | Includes pins, the latest readable native summary and excerpts from the conversation since then. The preview shows estimated tokens and counts of included and shortened text segments |
+| **Handoff pack** | Includes pins, the latest readable native summary and dialogue turns; consecutive tool calls fold into compact one-line summaries while real dialogue is packed first. The preview shows estimated tokens and included/clipped segment counts |
 | **Pins** | Press <kbd>p</kbd> in the reader to include the current message in the handoff pack. Compaction hooks also use your pins |
 | **Slim and continue** | Streams the session into a new copy in which tool outputs over 1.5k tokens and inline audio/image binary blobs (including items retained inside Codex `compacted` snapshots) become one-line notes while prompts, short stdout and encrypted summaries stay intact, registers it in the desktop index and resumes natively. The original is untouched (Claude, Codex) |
 | **Compaction policy** | Open "Compaction policy…" in the project menu to set automatic compaction and its trigger point per project or globally. teri backs up the configuration before writing |
@@ -112,11 +112,11 @@ Press `t` to hand off a session or `z` to save the handoff pack alone. Both open
 | **Compaction hooks** | Install `PreCompact` and `SessionStart(compact)`. Before compaction, teri archives the session and saves a handoff pack as a checkpoint. Afterwards it restores pins, to-dos and changed file names |
 | **OpenCode compaction plugin** | Installs `.opencode/plugins/teri.js`, which uses OpenCode's native `compaction` hook: archive and checkpoint first, then hand the shared prompt, pins and working state to OpenCode's summarizer |
 | **Claude status line** | `teri statusline` plugs into Claude's native `statusLine`: context gauge, compaction count, and a nudge near the compaction point (`TERI_STATUSLINE_WARN`, default 80%) |
-| **Handoff budget** | About 30,000 tokens by default. When you select a client, teri adjusts the budget based on 15% of its window (configurable with `TERI_PACK_PCT`) |
+| **Handoff budget** | About 30,000 tokens by default. Scales to 15% of the target client's real window (`TERI_PACK_PCT` configurable): up to 45k for Codex and 150k for 1M-window targets (Antigravity, Gemini) |
 | **Edit before handoff** | Press <kbd>e</kbd> in the preview. Save and exit the editor, check the changes and press Enter to confirm |
 | **Fork from any turn** | Press <kbd>f</kbd> in the reader to fork a new session that keeps everything up to that turn. OpenCode uses its own `session.fork`; at the last turn Claude uses `--fork-session` and Codex `codex fork`; mid-way, teri writes a truncated copy |
 | **Merge sessions** | Mark sessions with Space, press Enter and choose Merge. teri uses the same excerpt rules for each conversation and splits the budget across them |
-| **Cross-client handoff** | The original stays intact. Codex prefers its local app-server. Other clients use a file. The pack body stays out of command-line arguments |
+| **Cross-client handoff** | The original stays intact and each direction takes one highest-fidelity path automatically: Codex, Claude Code and OpenCode receive native multi-turn sessions (zero `.md` files left on disk, resume directly into chat); Antigravity and Gemini receive one high-fidelity private `handoff.md` with automatic cleanup of stale transfer folders older than 7 days |
 
 <details>
 <summary>Compaction settings across clients</summary>
@@ -147,6 +147,17 @@ Measured locally on two multi-day multimodal Codex sessions:
 - **Diagnose (`teri ctx`)** Skips superseded historical snapshots and inspects only the final active `compacted` snapshot plus subsequent turns: in the 2.26 GB Session A (41 compactions, 3,675 tool calls), it pinpointed a single 98.7 MB active snapshot carrying 173 inline audio/image blocks; in the 1.31 GB Session B (31 compactions), it identified 38.7 MB of active inline media alongside 73k tokens of script output noise.
 - **Stream-slim (`teri slim`)** Streams a new session line by line (leaving the original untouched), strips inline audio/image blobs and tool outputs over 1.5k tokens while preserving all prompts, short stdout, encrypted compaction summaries and 1:1 `replacement_history_metadata` alignment, and registers the new thread with the local `codex app-server`. Session A's active snapshot dropped from **98.7 MB to 1.2 MB (-98.8%)** in 4.0 seconds; Session B dropped from **1.31 GB to 137 MB (-89.8%)** in 2.7 seconds with zero inline binary bloat left.
 - **Native compaction or local handoff** With upload payloads back to normal size, native Codex compaction succeeded in a single pass with zero retries—dropping Session A from **245k / 258k (94%) to 37k (14%)** and Session B from **151k / 258k (58%) to 40k (15%)**. When starting fresh or switching clients is preferable, `teri pack` distills the same multi-GB logs locally in ~2.8 seconds into a **~29k-token** handoff pack.
+
+### Multi-dimensional cross-agent handoff evaluation
+
+Evaluated on a real 5-day Codex session (154.7 MB, 897 dialogue turns, 5,923 tool calls, 37 encrypted compactions) and an 8.7 MB multi-turn Antigravity session, comparing `v1.3.0` (raw tool-call lines + 30k cap) against `v1.4.0` (tool-burst folding, dialogue-first packing, 1M window scaling and native multi-turn conversion):
+
+<p align="center">
+  <img src="assets/eval-handoff.en.png" alt="teri multi-dimensional cross-agent handoff evaluation" width="100%">
+</p>
+
+- **Zero multi-day blackout (Codex → Antigravity)**: Under `v1.3.0`, 5,923 tool lines starved the 30k budget and blacked out 3 full days (0/666 messages retained; 8.1% overall). In `v1.4.0`, `teri` builds a single 416 KB high-fidelity file in **0.93 s** retaining **897/897 (100.0%, 0 clipped)**, infers the active working repository and passes live Day-1 & Day-5 model recall.
+- **Zero-MD native multi-turn conversion (Codex, Claude Code, OpenCode)**: `Antigravity → Codex` (2.36 s, 9 native turns / 18 UI items, 6.4 s direct recall with zero file reads), `Codex → OpenCode` (2.84 s, 46 native turns / 92 messages imported natively), `Antigravity → Claude Code` (0.14 s, 9 turns with `parentUuid` chain) and `Codex → Codex` (3.17 s, 56 turns / 112 items, **-99.7%** smaller) all land directly as native multi-turn sessions with zero leftover Markdown files.
 
 ## Sessions and projects
 
@@ -259,7 +270,8 @@ The arrow keys, <kbd>Enter</kbd> and <kbd>Esc</kbd> are enough for everything. L
 | `teri sessions --all` | List all discovered sessions, including those without a linked project |
 | `teri archive [--all] [--quiet]` | Archive sessions with new content in the current project, or in all projects. For append-only logs only the new part is compressed |
 | `teri ctx <session-id>` | Context analysis: usage, make-up, largest items, possible savings, compaction history |
-| `teri pack <id>...` | Save a handoff pack and print its path. Pass multiple session IDs to combine them in one file |
+| `teri pack <id>... [--to target]` | Save a handoff pack and print its path. Pass multiple session IDs to combine them in one file |
+| `teri handoff <id> <target>` | Hand off via the target's single highest-fidelity path (native multi-turn for Codex/Claude/OpenCode; single file for Antigravity/Gemini) |
 | `teri slim <session-id>` | Make a slimmed copy and print the new session file |
 | `teri fork <session-id> [--turn N]` | Fork keeping the first N turns (default: all) and print the command that opens it |
 | `teri rename <session-id> <title>` | Rename, written to the client's own title record |

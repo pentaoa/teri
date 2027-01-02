@@ -83,7 +83,7 @@ To go from Codex to Claude, select a `CX` session and press `t`, then Enter. To 
 
 The original session stays intact. Both clients share project files and keep independent histories. When transferring to Claude or Codex, teri tries to reuse the saved title. Other targets choose their own titles. Rename read-only sessions in the original client.
 
-For a handoff to Codex, teri uses the local `codex app-server` to load the history and starts `codex resume` with the new thread ID. If direct loading is unavailable, teri announces a fallback to a file. Claude reads the pack via `--append-system-prompt-file` and needs `--name` support to reuse a title. OpenCode receives a path to read. The pack body stays out of command-line arguments. Titles and paths may appear in the process list.
+When transferring to **Codex, Claude Code or OpenCode**, teri automatically converts the selected dialogue directly into a **native multi-turn session** (native `rollout-*.jsonl` registered via `codex app-server` for Codex, native `parentUuid`-chained JSONL for Claude Code, and `opencode --standalone session import` for OpenCode), leaving zero leftover `.md` files on disk and opening directly into native multi-turn chat. Manual `$EDITOR` edits in the preview still take precedence via the edited pack file. For **Antigravity and Gemini CLI**, teri writes a single high-fidelity `handoff.md` inside a private directory (scaled to their 1M window up to 150k tokens) and automatically prunes stale transfer directories older than 7 days.
 
 ## Context analysis
 
@@ -217,7 +217,8 @@ teri sessions [dir]     list sessions
 teri sessions --all     list all discovered sessions, including those without a linked project
 teri archive [--all]    archive sessions with new content (--quiet prints nothing)
 teri ctx <session-id>   context analysis and compaction history (an id prefix is enough)
-teri pack <id>...       save a handoff pack and print its path, merging multiple sessions into one file
+teri pack <id>... [--to target] save a handoff pack and print its path, merging multiple sessions into one file
+teri handoff <id> <target>      hand off via the target's single highest-fidelity path (native multi-turn or single file)
 teri slim <session-id>  make a slimmed copy and print the new session file
 teri fork <session-id> [--turn N]   fork
 teri rename <session-id> <title>    rename

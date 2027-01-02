@@ -1752,43 +1752,78 @@ impl App {
         {
             title.clear();
         }
-        let path = match edited {
-            Some(x) if !target.is_some_and(Client::read_only) => x,
-            _ => match pack::write_for(&s, p, target) {
-                Ok(x) => x,
-                Err(e) => return self.say(format!("写入交接包失败：{e}"), false),
-            },
-        };
         let tokens = human_tokens(p.tokens);
         let source_tokens = human_tokens(p.source_tokens);
         let redactions = p.redactions;
+        let pack_clone = p.clone();
         self.modals.clear();
         match target {
+            Some(to) if crate::native_handoff::supports(to) && edited.is_none() && !pack_clone.turns.is_empty() => {
+                let turns = pack_clone.turns.len();
+                let banner = format!(
+                    "teri › {} 会话 {} 原生转为 {} 新会话（{turns} 轮，约 {tokens} token）",
+                    from.label(),
+                    s.short_id(),
+                    to.label()
+                );
+                let s_fallback = s.clone();
+                self.pending = Some((
+                    Box::new(
+                        move || match crate::native_handoff::create(to, &proj_dir, &title, &pack_clone) {
+                            Ok(nh) => nh.cmd,
+                            Err(err) => {
+                                eprintln!("teri › 原生转换失败，回退为交接文件：{err}");
+                                match pack::write_for(&s_fallback, &pack_clone, Some(to)) {
+                                    Ok(path) => ops::handoff_cmd(from, to, &proj_dir, &path, &title),
+                                    Err(_) => ops::new_cmd(to, &proj_dir, None),
+                                }
+                            }
+                        },
+                    ),
+                    banner,
+                ));
+            }
             Some(to) => {
+                let path = match edited {
+                    Some(x) if !to.read_only() => x,
+                    _ => match pack::write_for(&s, &pack_clone, Some(to)) {
+                        Ok(x) => x,
+                        Err(e) => return self.say(format!("写入交接包失败：{e}"), false),
+                    },
+                };
                 let banner = format!(
                     "teri › {} 会话 {} 的交接包约 {tokens} token，在 {} 新会话里继续",
                     from.label(),
                     s.short_id(),
                     to.label()
                 );
-                // Prepare the native thread after restoring the terminal.
+                // Prepare the target session after restoring the terminal.
                 self.pending = Some((
                     Box::new(move || ops::handoff_cmd(from, to, &proj_dir, &path, &title)),
                     banner,
                 ));
             }
-            None => self.info_with_open(
-                "交接包已生成",
-                vec![
-                    format!("交接包约 {tokens} token（原上下文约 {source_tokens}）"),
-                    if redactions > 0 {
-                        format!("已遮盖 {redactions} 处疑似密钥")
-                    } else {
-                        "未发现疑似密钥".into()
+            None => {
+                let path = match edited {
+                    Some(x) => x,
+                    None => match pack::write_for(&s, &pack_clone, None) {
+                        Ok(x) => x,
+                        Err(e) => return self.say(format!("写入交接包失败：{e}"), false),
                     },
-                ],
-                path.display().to_string(),
-            ),
+                };
+                self.info_with_open(
+                    "交接包已生成",
+                    vec![
+                        format!("交接包约 {tokens} token（原上下文约 {source_tokens}）"),
+                        if redactions > 0 {
+                            format!("已遮盖 {redactions} 处疑似密钥")
+                        } else {
+                            "未发现疑似密钥".into()
+                        },
+                    ],
+                    path.display().to_string(),
+                )
+            }
         }
     }
 
