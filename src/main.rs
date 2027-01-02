@@ -1,21 +1,8 @@
-mod antigravity;
-mod codex_handoff;
-mod context;
-mod gemini;
-mod hook;
-mod marks;
-mod memory;
-mod model;
-mod native_handoff;
-mod opencode;
-mod ops;
-mod pack;
-mod parse;
-mod pins;
-mod policy;
-mod prune;
+pub(crate) use teri_core::{
+    context, hook, marks, memory, model, native_handoff, ops, pack, parse, pins, policy, prune, util,
+};
+
 mod tui;
-mod util;
 
 use model::*;
 use util::*;
@@ -156,10 +143,6 @@ fn here() -> R<()> {
     tui::run(reg, Some(start), toast)
 }
 
-fn dir_arg(args: &Args) -> String {
-    canon(args.pos.first().map(|s| s.as_str()).unwrap_or("."))
-}
-
 fn add(args: &Args) -> R<()> {
     let mut reg = Registry::load()?;
     let d = dir_arg(args);
@@ -187,19 +170,6 @@ fn rm(args: &Args) -> R<()> {
     reg.save()?;
     println!("已移出 {}  {}（文件和归档都没动）", p.name, p.path);
     Ok(())
-}
-
-fn group(reg: &Registry, all: &[Session]) -> Vec<Vec<usize>> {
-    let mut g = vec![vec![]; reg.projects.len()];
-    for (i, s) in all.iter().enumerate() {
-        if s.meta.user_msgs == 0 && s.arch != Arch::Only && s.client != Client::Antigravity {
-            continue;
-        }
-        if let Some(pi) = reg.find(&s.meta.cwd) {
-            g[pi].push(i);
-        }
-    }
-    g
 }
 
 fn stats_cmd(args: &Args) -> R<()> {

@@ -73,6 +73,15 @@ impl Pack {
             self.coverage.included, self.coverage.total, self.coverage.clipped
         )
     }
+
+    pub fn coverage_counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.coverage.included,
+            self.coverage.total,
+            self.coverage.clipped,
+            self.coverage.dropped,
+        )
+    }
 }
 
 struct Entry<'a> {

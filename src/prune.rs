@@ -133,7 +133,7 @@ pub fn run(args: &Args) -> R<()> {
     let project = if args.flag("all") {
         None
     } else {
-        let d = crate::dir_arg(args);
+        let d = dir_arg(args);
         Some(reg.find(&d).ok_or_else(|| format!("{d} 不在名单里（或者用 --all）"))?)
     };
     let all = scan();

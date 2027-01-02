@@ -1252,6 +1252,20 @@ pub(crate) fn valid_id(id: &str) -> bool {
     !matches!(id, "" | "." | "..") && !id.contains(['/', '\\', ':', '\0'])
 }
 
+/// Group scanned sessions into each registered project (matching deepest project root).
+pub fn group(reg: &Registry, all: &[Session]) -> Vec<Vec<usize>> {
+    let mut g = vec![vec![]; reg.projects.len()];
+    for (i, s) in all.iter().enumerate() {
+        if s.meta.user_msgs == 0 && s.arch != Arch::Only && s.client != Client::Antigravity {
+            continue;
+        }
+        if let Some(pi) = reg.find(&s.meta.cwd) {
+            g[pi].push(i);
+        }
+    }
+    g
+}
+
 pub fn archive_root() -> PathBuf {
     data_dir().join("archive")
 }

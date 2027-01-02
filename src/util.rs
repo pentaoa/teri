@@ -781,6 +781,11 @@ mod tests {
     }
 }
 
+/// Resolve the first positional directory argument (or `.`) into a canonical path.
+pub fn dir_arg(args: &Args) -> String {
+    crate::model::canon(args.pos.first().map(|s| s.as_str()).unwrap_or("."))
+}
+
 /// Rough token estimate without a tokenizer: CJK and other wide characters cost about
 /// one token each, everything else about four bytes per token.
 pub fn est_tokens(s: &str) -> u64 {

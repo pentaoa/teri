@@ -1,1 +1,5 @@
 target/
+node_modules/
+apps/teri-desktop/dist/
+apps/teri-desktop/src-tauri/target/
+apps/teri-desktop/src-tauri/gen/

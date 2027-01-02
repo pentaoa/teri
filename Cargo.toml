@@ -9,11 +9,24 @@ repository = "https://github.com/pentaoa/teri"
 keywords = ["tui", "claude-code", "codex", "opencode", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
 
+[lib]
+name = "teri_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "teri"
+path = "src/main.rs"
+required-features = ["tui"]
+
+[features]
+default = ["tui"]
+tui = ["dep:ratatui", "dep:crossterm"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-ratatui = "0.30"
-crossterm = "0.29"
+ratatui = { version = "0.30", optional = true }
+crossterm = { version = "0.29", optional = true }
 flate2 = "1"
 sha2 = "0.10"
 regex = "1"
