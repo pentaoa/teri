@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Default capability for teri desktop",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-start-dragging"]
 }

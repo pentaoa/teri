@@ -6,7 +6,7 @@ use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -500,7 +500,23 @@ impl Session {
     }
 
     pub fn key(&self) -> String {
-        format!("{}:{}", self.client.key(), self.meta.id)
+        let base = format!("{}:{}", self.client.key(), self.meta.id);
+        // Codex splits one logical thread across several rollout files. The
+        // continuation files keep the original session id, but carry a unique
+        // segment id after `<session-id>_`. Include that segment in the key so
+        // UI rows, marks, and cached lookups address the exact rollout file.
+        if self.client == Client::Codex {
+            if let Some(name) = self.path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+                let marker = format!("-{}_", self.meta.id);
+                if let Some(pos) = name.find(&marker) {
+                    let segment = name[pos + marker.len()..].split('.').next().unwrap_or("");
+                    if !segment.is_empty() {
+                        return format!("{base}:{segment}");
+                    }
+                }
+            }
+        }
+        base
     }
     pub fn short_id(&self) -> &str {
         let id = &self.meta.id;
@@ -832,6 +848,11 @@ pub fn scan() -> Vec<Session> {
         }
     }
     sessions.sort_by_key(|a| std::cmp::Reverse(a.meta.last_ts));
+    // A source file can occasionally have a byte-identical copy under a
+    // different directory. Keep the newest entry for any identical key while
+    // preserving the distinct Codex rollout segments above.
+    let mut seen = HashSet::new();
+    sessions.retain(|s| seen.insert(s.key()));
     sessions
 }
 
@@ -1668,6 +1689,49 @@ mod tests {
         assert_eq!(
             payload_type(r#"{"type": "response_item", "payload": {"type": "message"}}"#),
             "message"
+        );
+    }
+
+    #[test]
+    fn codex_rollout_segments_have_unique_keys() {
+        let id = "01a15ec8-c0d1-7162-af46-792125708676";
+        let make = |name: &str, last_ts: i64| Session {
+            client: Client::Codex,
+            path: Some(PathBuf::from(name)),
+            meta: Meta {
+                id: id.into(),
+                last_ts,
+                ..Default::default()
+            },
+            size: 0,
+            mtime: 0,
+            arch: Arch::None,
+            arch_size: 0,
+        };
+        let primary = make(&format!("rollout-2026-10-21T22-06-17-{id}.jsonl.zst"), 10);
+        let continuation = make(
+            &format!("rollout-2026-10-22T13-08-04-{id}_01a16202-5be1-7532-9212-4aa5974cb475.jsonl.zst"),
+            20,
+        );
+        assert_eq!(primary.key(), format!("codex:{id}"));
+        assert_eq!(
+            continuation.key(),
+            format!("codex:{id}:01a16202-5be1-7532-9212-4aa5974cb475")
+        );
+        assert_ne!(primary.key(), continuation.key());
+
+        // If a duplicated file shares a key, the newest entry (sorted first)
+        // wins while continuation segments remain separate sessions.
+        let newer_copy = make(&format!("rollout-2026-10-21T22-06-17-{id}.jsonl.zst"), 30);
+        let mut sessions = vec![newer_copy, primary, continuation];
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.meta.last_ts));
+        let mut seen = HashSet::new();
+        sessions.retain(|s| seen.insert(s.key()));
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].meta.last_ts, 30);
+        assert_eq!(
+            sessions[1].key(),
+            format!("codex:{id}:01a16202-5be1-7532-9212-4aa5974cb475")
         );
     }
     #[test]

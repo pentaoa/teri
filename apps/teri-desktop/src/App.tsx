@@ -47,6 +47,17 @@ function readInitialTheme(): ThemeMode {
   return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
 }
 
+/** Keep React rows one-to-one with selectable sessions even if an older
+ * backend returns duplicate keys (for example repeated Codex snapshots). */
+function uniqueSessionRows(rows: SessionDto[]): SessionDto[] {
+  const seen = new Set<string>();
+  return rows.filter((s) => {
+    if (seen.has(s.key)) return false;
+    seen.add(s.key);
+    return true;
+  });
+}
+
 function WorkspaceSkeleton() {
   return (
     <div className="h-screen w-screen flex overflow-hidden surface-stage">
@@ -217,9 +228,10 @@ export default function App() {
       );
     });
     if (sortMode === "size") {
-      return [...list].sort((a, b) => b.size_bytes - a.size_bytes || b.last_ts - a.last_ts);
+      const sorted = [...list].sort((a, b) => b.size_bytes - a.size_bytes || b.last_ts - a.last_ts);
+      return uniqueSessionRows(sorted);
     }
-    return [...list].sort((a, b) => b.last_ts - a.last_ts);
+    return uniqueSessionRows([...list].sort((a, b) => b.last_ts - a.last_ts));
   }, [ws, currentProject, filterText, sortMode]);
 
   const selectedSession: SessionDto | null = useMemo(() => {
@@ -481,17 +493,20 @@ export default function App() {
       {/* 1. LEFT WORKSPACE RAIL (shared 56px top bar baseline) */}
       {railOpen && (
         <aside className="w-[220px] shrink-0 surface-rail divider-r flex flex-col min-h-0">
-          <div className="h-14 px-3.5 divider-b flex items-center justify-between shrink-0">
-            <div className="flex items-center gap-2">
+          <div
+            data-tauri-drag-region="deep"
+            className="h-14 pl-[88px] pr-2.5 divider-b flex items-center justify-between shrink-0"
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
               <img
                 src={teriLogoSvg}
                 alt="teri"
-                width={20}
-                height={20}
+                width={18}
+                height={18}
                 draggable={false}
                 className="shrink-0 select-none"
               />
-              <span className="font-semibold text-[15px] tracking-tight text-[var(--text-1)]">
+              <span className="font-semibold text-[14px] tracking-tight text-[var(--text-1)]">
                 teri
               </span>
             </div>
@@ -501,7 +516,7 @@ export default function App() {
                 onClick={() => setGlobalSearchOpen(true)}
                 title="全局搜索 (Ctrl+K)"
                 aria-label="全局搜索"
-                className="w-7 h-7 rounded-md flex items-center justify-center btn-quiet cursor-pointer"
+                className="w-6 h-6 rounded-md flex items-center justify-center btn-quiet cursor-pointer"
               >
                 <Search className="w-3.5 h-3.5" />
               </button>
@@ -509,7 +524,7 @@ export default function App() {
                 onClick={() => void refresh()}
                 title="重新扫描 (R)"
                 aria-label="重新扫描"
-                className="w-7 h-7 rounded-md flex items-center justify-center btn-quiet cursor-pointer"
+                className="w-6 h-6 rounded-md flex items-center justify-center btn-quiet cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
               </button>
@@ -517,7 +532,7 @@ export default function App() {
                 onClick={() => setAddProjOpen(true)}
                 title="添加工作区目录"
                 aria-label="添加工作区目录"
-                className="w-7 h-7 rounded-md flex items-center justify-center btn-quiet cursor-pointer"
+                className="w-6 h-6 rounded-md flex items-center justify-center btn-quiet cursor-pointer"
               >
                 <FolderPlus className="w-3.5 h-3.5" />
               </button>
@@ -610,7 +625,10 @@ export default function App() {
 
       {/* 2. MIDDLE SESSION LIST (exact 56px top bar baseline) */}
       <section className="w-[320px] lg:w-[356px] shrink-0 surface-list divider-r flex flex-col min-h-0">
-        <div className="h-14 px-3.5 divider-b flex items-center justify-between gap-2 shrink-0">
+        <div
+          data-tauri-drag-region="deep"
+          className={`h-14 ${railOpen ? "pl-3.5" : "pl-[88px]"} pr-3.5 divider-b flex items-center justify-between gap-2 shrink-0`}
+        >
           <div className="flex items-center gap-1.5 min-w-0">
             <button
               onClick={() => setRailOpen((v) => !v)}
@@ -749,7 +767,10 @@ export default function App() {
           </div>
         ) : (
           <>
-            <header className="h-14 px-6 divider-b flex items-center justify-between gap-4 shrink-0">
+            <header
+              data-tauri-drag-region="deep"
+              className="h-14 px-6 divider-b flex items-center justify-between gap-4 shrink-0"
+            >
               <div className="min-w-0 flex items-center gap-2.5">
                 <ClientLogo
                   client={selectedSession.client}
